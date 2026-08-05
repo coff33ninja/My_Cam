@@ -334,7 +334,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 
 ### To confirm at implementation
 
-4. Android transport SDK artifact (WebRTC Android SDK; exact Maven coordinates verified, not assumed).
+4. ~~Android transport SDK artifact~~ **resolved:** `io.getstream:stream-webrtc-android:1.3.10` on Maven Central — a modern libwebrtc fork whose Java API (PeerConnectionFactory, RtpCapabilities, DataChannel.Buffer, RTCStats) is used by `android/app`. `setCodecPreferences` narrows the offer to H.264; mDNS obfuscation is disabled via field trial for plain host candidates.
 5. Naming/branding of the virtual cameras and the product.
 
 ## 15. Diagnostics & verification

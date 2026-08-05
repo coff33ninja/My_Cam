@@ -5,7 +5,7 @@
 //
 // The Go producer (internal/virtualcam) and the native DirectShow capture
 // filter (vcam-filter/) communicate through one named file mapping,
-// "Local\MyCamVcam" by default. The Go side mirrors this layout in ring.go; a
+// "Global\MyCamVcam" by default. The Go side mirrors this layout in ring.go; a
 // Go test asserts that the mirror matches the constants below. Change this
 // header first.
 //

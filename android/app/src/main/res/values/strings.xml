@@ -1,3 +1,12 @@
 <resources>
     <string name="app_name">MyCam</string>
+    <string name="status_idle">Idle — point at the QR code to pair</string>
+    <string name="status_pairing">Scanning QR code…</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_streaming">Streaming</string>
+    <string name="status_error">Error: %1$s</string>
+    <string name="btn_pair">Pair</string>
+    <string name="btn_stop">Stop</string>
+    <string name="btn_switch">Switch</string>
+    <string name="btn_torch">Torch</string>
 </resources>

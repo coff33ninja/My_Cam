@@ -9,9 +9,11 @@ Camera-first, local-first. The full contract is in `docs/SPEC.md`.
 
 ## Status
 
-The PC side is the entire current implementation. `mycam-sender` (an x264 test
-pattern over WebRTC) stands in for the Android app, which does not exist yet
-(`android/app` is an empty placeholder).
+The Android app now exists as a full implementation under `android/` (CameraX
+capture, WebRTC H.264 transport, control channel, QR pairing, capability probe,
+telemetry) and compiles cleanly, but has not been run on a physical device yet.
+Until an on-device pass, `mycam-sender` (an x264 test pattern over WebRTC)
+stands in for the phone in live tests.
 
 What works today, verified live:
 
@@ -67,6 +69,7 @@ receiver decodes and publishes YUY2 frames into a named shared-memory ring
 | `internal/diag` | Dashboard self-test (ffmpeg, vcam ring, CPU/RAM/disk/adapters) |
 | `vcam-filter` | DirectShow virtual camera filter (C++, MSVC) |
 | `vcam-mf` | Media Foundation virtual camera backend (C++, MSVC) |
+| `android` | Android app (Kotlin): capture, WebRTC transport, control, pairing, probe, telemetry |
 | `scripts` | Build + verification scripts |
 | `docs` | Spec, ADRs, findings |
 
@@ -87,6 +90,21 @@ Requires Windows 10/11, Go 1.26+, and `ffmpeg` on PATH (the decode pipeline's
 sole external binary). The native virtual camera backends additionally require
 MSVC — Visual Studio 2022 (Community is fine) with the Desktop C++ workload and
 a Windows 10/11 SDK (10.0.26100.0 verified).
+
+### Android app
+
+```powershell
+# build the debug APK; add -Install to also adb install -r and launch on a device
+powershell -File scripts\build-android.ps1 -Install
+```
+
+Or manually: `cd android` then `.\gradlew.bat :app:assembleDebug --no-daemon --no-watch-fs`
+and `adb install -r app\build\outputs\apk\debug\app-debug.apk`.
+
+Requires JDK 17/21 and the Android SDK 35 (`android/local.properties` →
+`sdk.dir`). The project Gradle wrapper is pinned to 8.10.2. Open the app, point
+at the PC's pairing QR, or open a `mycam://pair?...` link. Device verification
+is pending (see `docs/STATUS.md`).
 
 ## Virtual camera
 

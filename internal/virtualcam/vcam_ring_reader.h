@@ -19,9 +19,13 @@
 #include "vcam_ring.h"
 #undef _Static_assert
 
-// Ring name, matching internal/virtualcam DefaultName. "Local\" makes the
-// session-local namespace explicit.
-static const wchar_t *const kRingName = L"Local\\MyCamVcam";
+// Ring name, matching internal/virtualcam DefaultName. The Global namespace is
+// required so the mapping is visible across sessions: FrameServer activates
+// the MF source in session 0 (NT AUTHORITY\LocalService) while the producer
+// runs in the user's session; "Local\" objects are per-session and invisible
+// to it. The producer grants Everyone read/write access (see
+// internal/virtualcam/vcam.go).
+static const wchar_t *const kRingName = L"Global\\MyCamVcam";
 
 // Unix epoch time in milliseconds, the unit the producer writes into
 // header.last_write_ms (internal/virtualcam/vcam.go).

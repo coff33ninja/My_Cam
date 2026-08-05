@@ -1,7 +1,8 @@
 // Package virtualcam is the Go producer/consumer side of the virtual camera
-// shared memory ring buffer. The Go server maps "Local\MyCamVcam", writes
-// decoded YUY2 frames, and the native DirectShow filter reads the newest
-// committed frame for delivery to capture consumers.
+// shared memory ring buffer. The Go server maps "Global\MyCamVcam", writes
+// decoded YUY2 frames, and the native backends (DirectShow filter, Media
+// Foundation source) read the newest committed frame for delivery to capture
+// consumers.
 //
 // Windows-only. Building this package on non-Windows platforms is unsupported.
 package virtualcam
@@ -17,8 +18,45 @@ import (
 )
 
 // DefaultName is the named file-mapping object the producer creates and the
-// DirectShow filter opens. Kept stable across the two processes.
-const DefaultName = "MyCamVcam"
+// native backends open. It lives in the Global namespace so the Media
+// Foundation source is reachable from FrameServer, which activates it in
+// session 0 (NT AUTHORITY\LocalService) while mycam runs in the user's
+// session; "Local\" objects are per-session and invisible across sessions.
+// Creating Global-namespace objects requires SeCreateGlobalPrivilege, so mycam
+// must run elevated.
+const DefaultName = `Global\MyCamVcam`
+
+var procConvertSddlToSd = windows.NewLazySystemDLL("advapi32.dll").NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+
+// makeSecurityAttributes returns a SECURITY_ATTRIBUTES whose DACL grants
+// Everyone read/write access to the mapping. FrameServer must open the
+// Global-namespace mapping read-write to serve the MF virtual camera (ADR-004:
+// the consumer's LOCK CMPXCHG atomic-load protocol faults on a read-only page),
+// and the default DACL of a user-created Global object would deny LocalService
+// write access. The mapping carries only unencrypted video frames, so a
+// permissive DACL is acceptable here.
+func makeSecurityAttributes() (*windows.SecurityAttributes, error) {
+	sddl, err := windows.UTF16PtrFromString("D:(A;;GA;;;WD)")
+	if err != nil {
+		return nil, err
+	}
+	var sd *windows.SECURITY_DESCRIPTOR
+	r1, _, e1 := procConvertSddlToSd.Call(
+		uintptr(unsafe.Pointer(sddl)),
+		uintptr(1), // SDDL_REVISION_1
+		uintptr(unsafe.Pointer(&sd)),
+		0)
+	if r1 == 0 {
+		if e1 != syscall.Errno(0) {
+			return nil, e1
+		}
+		return nil, syscall.EINVAL
+	}
+	return &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}, nil
+}
 
 // fileMapAllAccess is FILE_MAP_ALL_ACCESS (0x0006), which x/sys does not name.
 const fileMapAllAccess = windows.FILE_MAP_WRITE | windows.FILE_MAP_READ
@@ -92,13 +130,20 @@ func New(name string, cfg Config) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	sa, err := makeSecurityAttributes()
+	if err != nil {
+		return nil, fmt.Errorf("vcam: security descriptor: %w", err)
+	}
 	handle, err := windows.CreateFileMapping(
 		windows.InvalidHandle,
-		nil,
+		sa,
 		windows.PAGE_READWRITE,
 		uint32(total>>32), uint32(total),
 		wn,
 	)
+	// The descriptor is copied into the kernel object; the local copy is no
+	// longer needed.
+	_ , _ = syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(sa.SecurityDescriptor))))
 	if err != nil {
 		// ERROR_ALREADY_EXISTS is not a failure: the named mapping already
 		// exists (e.g. a peer producer created it) and the returned handle
