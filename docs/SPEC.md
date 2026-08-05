@@ -1,0 +1,275 @@
+# My_Cam — Wireless Camera Bridge
+
+Specification. Working title `My_Cam`. This document defines what we are building, why, and how it is verified. Code does not exist yet; this is the contract for everything that follows.
+
+---
+
+## 1. Goal
+
+One Android phone acts as a wireless camera for a Windows PC: the phone streams its camera(s) to the PC over local Wi-Fi, the PC exposes it as a virtual camera alongside the PC's own webcam, and phone + PC cameras can run simultaneously — individually or composited into one feed.
+
+The product is camera-first. It does one thing and does it well.
+
+## 2. Scope
+
+### In scope (v1)
+
+| Piece | Deliverable |
+| --- | --- |
+| Android app | Camera capture (CameraX, Camera2 probe), hardware H.264/H.265 encode, WebRTC transport, QR pairing, control channel, front/rear switching, torch, mic audio, quality presets, battery/temperature/Wi-Fi stats |
+| PC companion | WebRTC receiver service (multi-peer), local web dashboard (pairing QR, sources, live preview, stats, recommendations), virtual camera output, capability engine, local device-profile DB, self-learning feedback |
+| Multi-camera | N phone sources + PC webcam; each source exposable as its own virtual camera, plus one composited feed |
+| Fallback | If no virtual camera backend is available, the dashboard still gives a low-latency preview and a browser-consumable URL |
+
+### Out of scope (v1)
+
+- iOS app
+- Internet / remote (non-LAN) streaming
+- USB fallback transport
+- Custom native kernel-driver virtual camera (separate research track, later phase)
+- Bluetooth control channel
+- Phone-side recording
+- Two-way audio (PC → phone speaker)
+- A compatibility web service (interface reserved, local-first is the default)
+
+## 3. Principles
+
+1. **Hardware APIs are authoritative; web/DB information is advisory.** If the spec sheet says 4K60 but Camera2 says no, the phone wins.
+2. **Local-first.** Everything works on a single LAN with zero cloud dependency. Remote lookup is an optional later layer.
+3. **Camera-first.** No file manager, no weather widget, no remote-control bloat.
+4. **Composable.** Phone camera → transport → PC service → virtual camera / composite is a pipeline of swappable modules, so MediaPipe processing or new transports slot in later without redesign.
+
+## 4. Architecture
+
+```
+              ANDROID PHONE                        WINDOWS PC
+   CameraX / Camera2 capture                 Dashboard (web UI, QR, stats)
+          │                                          ▲
+   H.264/H.265 hardware encoder                      │
+          │                                          │
+   WebRTC peer ────────────────►  ReceiverService (Pion WebRTC, multi-peer)
+          │  (H.264 + Opus +                        │
+          │   DataChannel control)                  │
+          │                          ┌──────────────┴──────────────┐
+          │                          ▼                            ▼
+   Capability report ──►      CapabilityEngine             Compositor
+                               (profile DB,                (single feed,
+                                recommendations,            layouts)
+                                self-learning)
+                                            │
+                                            ▼
+                                     VirtualCamOutput
+                               (v1: OBS Virtual Camera,
+                                fallback: preview/URL)
+```
+
+### Modules (PC)
+
+| Module | Responsibility |
+| --- | --- |
+| `receiver` | N concurrent WebRTC peers; video+audio+data channel; stats (latency, loss, jitter) |
+| `signaling` | Local WebSocket + HTTP server; pairing-token issuance; SDP exchange |
+| `capability` | Device profile store (SQLite), recommendation engine, stream-outcome learning |
+| `compositor` | Merges sources (side-by-side / PIP / grid) when "Combined" is requested |
+| `virtualcam` | Feeds a source or composite to the virtual camera backend; preview fallback |
+| `dashboard` | Served by the same process; QR pairing, source management, layouts, stats, recommendations |
+
+### Modules (Android)
+
+| Module | Responsibility |
+| --- | --- |
+| `capture` | CameraX/Camera2; camera switching, torch, zoom |
+| `encode` | MediaCodec hardware H.264/H.265 at negotiated settings |
+| `transport` | WebRTC peer (video + optional Opus audio + data channel) |
+| `control` | Sends/receives control JSON over the data channel |
+| `pairing` | QR scan → signaling connect → ICE exchange |
+| `probe` | Camera2 capability enumeration and live setting validation |
+| `telemetry` | Battery, temperature, Wi-Fi signal, stream health |
+
+## 5. Transport & protocol
+
+- **Transport:** WebRTC (DTLS-SRTP). Chosen for hardware encoding, adaptive bitrate, congestion control, audio, encryption, and future NAT traversal.
+- **Video:** H.264 baseline→high (universal). H.265 negotiated only when both ends confirm support. Bitrate adapts via WebRTC congestion control; a manual quality preset caps the upper bound.
+- **Audio:** Opus mic stream, optional (default off).
+- **Control:** a dedicated RTCDataChannel. All messages are JSON.
+
+### Signaling / pairing
+
+1. PC starts `signaling` on a dynamic LAN port and renders a QR code.
+2. QR payload (URI):
+   ```
+   mycam://pair?v=1&host=<pc-lan-ip>&port=<port>&token=<single-use-token>
+   ```
+3. Phone scans → connects to `ws://host:port/ws?token=...`.
+4. Token is single-use, 60s TTL, regenerates on each pairing-session start, and is bound to the phone that consumed it. QR stops displaying once paired.
+5. SDP offer/answer + ICE candidates exchange over the WebSocket. ICE runs on the local network only (mDNS/STUN-free; direct host candidates). Media flows phone→PC.
+
+### Control messages (data channel, JSON)
+
+| Direction | Message | Purpose |
+| --- | --- | --- |
+| Phone → PC | `capability_report` | Device + camera metadata (see §7) |
+| PC → Phone | `set_source` | front / rear / off |
+| PC → Phone | `set_torch` | on / off |
+| PC → Phone | `set_quality` | resolution / fps / bitrate preset |
+| PC → Phone | `set_zoom` | zoom factor |
+| PC → Phone | `set_audio` | mic on / off |
+| Phone → PC | `telemetry` | battery, temperature, Wi-Fi RSSI, encode stats |
+| Phone → PC | `stream_event` | started / stopped / error / throttled |
+| Phone → PC | `probe_result` | result of a settings probe attempt |
+| Both | `ping` / `pong` | keepalive + RTT |
+| Both | `error` | structured failure info |
+
+## 6. Reconnect & resilience
+
+- Lost media connection → exponential backoff reconnect to the signaling server; the stream restarts automatically. Live stream = always drop old frames, never buffer.
+- Phone screen off / app backgrounded → foreground service holds the camera and stream.
+- Thermal throttling (from `telemetry`) → receiver automatically downgrades to the next-lower quality preset and notifies the user.
+- Multiple phones → each gets its own peer, its own virtual camera, and its own controls.
+
+## 7. Capability engine
+
+### 7.1 Capability report (phone → PC)
+
+Probed from Camera2 characteristics + MediaCodec — never from marketing specs.
+
+```json
+{
+  "device": { "manufacturer": "Samsung", "model": "SM-X520", "android": "16", "fingerprint": "samsung/sm-x520..." },
+  "cameras": [
+    {
+      "id": "0",
+      "facing": "rear",
+      "sizes": [["3840x2160", 30], ["1920x1080", 60], ["1920x1080", 30]],
+      "encoders": ["h264", "h265"],
+      "hardware_level": "full",
+      "capabilities": ["raw", "burst", "eis", "flash"],
+      "quirks": []
+    }
+  ]
+}
+```
+
+`quirks` is populated by probes and learned sessions — e.g. "4K disables stabilization", "autofocus lost above 1080p".
+
+### 7.2 Recommendation logic
+
+The PC picks the best configuration for the whole pipeline, not just the phone:
+
+```
+phone_capabilities ∩ pc_decode_capabilities ∩ network_budget
+```
+
+- Phone 4K + PC has HW H.265 decode + Wi-Fi 6 → recommend 4K30 H.265.
+- Phone 4K + old PC CPU + Wi-Fi 5 → recommend 1080p60 H.264.
+- Unknown device → conservative default (1080p30 H.264), then probe upward.
+
+### 7.3 Profile store
+
+- SQLite keyed by device fingerprint.
+- Lookup order: local profile → (future) remote compatibility service → generated probe profile.
+- Unknown device → run a probe pass: attempt candidate settings, record `probe_result` for each, cache the profile.
+
+### 7.4 Self-learning
+
+Every completed stream session logs a row:
+
+```
+device_fingerprint, camera_id, resolution, fps, codec, bitrate,
+stabilization, hdr, focus_mode, exposure_mode,
+outcome: SUCCESS | FAIL | CRASH | FRAME_DROPS | THERMAL | HIGH_LATENCY
+```
+
+Aggregated per device+config and surfaced as **⭐ recommended** / **⚠️ avoid**. The compatibility knowledge becomes real-world behavior, not a spec sheet. Data stays local.
+
+## 8. Virtual camera strategy
+
+| Tier | Backend | Status |
+| --- | --- | --- |
+| v1 | Native Media Foundation / DirectShow virtual camera | No OBS dependency. Research-heavy: filter registration, capture-device visibility, driver-signing question resolved up front |
+| fallback | Dashboard preview + LAN URL (e.g. WebRTC/HLS) | Always works |
+
+Virtual camera research tracks, resolved in Phase 0/2:
+
+1. **Backend shape:** user-mode DirectShow filter registered as a video capture source (with the whitelist/PrivateCamera approach) vs a signed kernel driver (the route DroidCam/e2eSoft take). Signed drivers cost money and time; user-mode is the default direction.
+2. **Consumer compatibility:** verify the chosen backend shows up in Discord, OBS, Teams, and Chromium.
+3. **Feed path:** a media pipeline (ffmpeg/libav or Media Foundation sink) writes frames into the virtual device. The same pipeline feeds the compositor.
+
+Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. The identical composite feeds the preview fallback, so one code path covers both.
+
+## 9. Security
+
+- Media is encrypted in transit (DTLS-SRTP) by construction.
+- Pairing token: single-use, 60s TTL, bound to the consuming phone.
+- No listening port is reachable without a valid token.
+- Pairing UI only active on demand; auto-expires.
+- No telemetry or analytics are sent off-LAN. Compatibility data is opt-in if a remote lookup is ever added.
+
+## 10. Constraints
+
+- **Latency:** typical end-to-end < 200 ms on a healthy LAN; acceptable < 400 ms. Live-stream semantics (always drop, never buffer).
+- **Multi-source:** the PC handles several simultaneous peers without the UI choking (target: 2 phone + 1 webcam on a mid-range PC).
+- **Battery:** quality presets should exist for battery-conscious streaming; app surfaces battery + temperature.
+- **Codec:** H.264 must work on essentially any Android device; H.265 is a bonus.
+- **Windows 10/11** for the PC companion.
+
+## 11. Edge cases
+
+| Case | Behavior |
+| --- | --- |
+| Wi-Fi drops mid-stream | Auto-reconnect with backoff; live feed resumes |
+| Weak 5 GHz / flaky router | Quality auto-downgrades; USB fallback noted as a future transport |
+| Phone locks screen | Foreground service keeps camera + stream alive |
+| Thermal throttle | Automatic downgrade + user notification |
+| No OBS installed | Preview + URL fallback; virtual camera disabled with a clear message |
+| Two phones at once | Separate peers, separate virtual cameras, independent controls |
+| Unknown phone model | Conservative default, probe pass, profile cached |
+| Pairing QR stale | Token expires; PC shows a fresh QR |
+| App killed mid-stream | PC shows source offline; reconnection offered |
+
+## 12. Acceptance criteria
+
+### Phase 1 — End-to-end proof of concept
+- [ ] Phone app scans PC QR, streams rear camera over LAN; PC dashboard shows live preview
+- [ ] Latency on a healthy Wi-Fi LAN is typically under 200 ms
+- [ ] Front/rear switch, torch, and quality preset changes work via the control channel while streaming
+- [ ] Disconnect (app killed, Wi-Fi off) and reconnect behaves correctly
+- [ ] Capability report is exchanged and the device profile is persisted to SQLite
+
+### Phase 2 — Virtual camera & audio
+- [ ] "Phone Camera" appears as a selectable camera in Discord/OBS/Teams without OBS running
+- [ ] Mic audio streams; toggle works
+- [ ] PC webcam is enumerable as its own source; "Phone Camera" and "PC Camera" coexist
+
+### Phase 3 — Compositing
+- [ ] "Combined Camera" outputs phone + PC side-by-side and PIP layouts
+- [ ] Layout switching works live without re-selecting the camera in the consuming app
+
+### Phase 4 — Capability intelligence
+- [ ] Recommendation engine picks sensible configs for known and unknown devices
+- [ ] Self-learning records sessions and surfaces ⭐/⚠️ ratings per device+config
+- [ ] Probe pass runs on unknown devices and caches results
+
+## 13. Roadmap
+
+| Phase | Content |
+| --- | --- |
+| 0 | This spec; ADRs for each locked decision; repo scaffold |
+| 1 | PC receiver + signaling + dashboard; Android capture + WebRTC; LAN proof of concept |
+| 2 | Native virtual camera (DirectShow/MFT); audio; multi-source; control polish |
+| 3 | Compositor + layouts |
+| 4 | Capability engine + profile DB + self-learning |
+| 5 | Research tracks: USB fallback, remote/NAT, iOS |
+
+## 14. Decisions
+
+### Locked
+
+1. **PC companion stack:** Go + Pion WebRTC, single binary, built-in web dashboard served by the same process. (ADR-001)
+2. **Virtual camera v1:** native Media Foundation / DirectShow, no OBS dependency. (ADR-002)
+3. **Composite backend:** ffmpeg `filter_complex` → virtual camera / preview.
+
+### To confirm at implementation
+
+4. Android transport SDK artifact (WebRTC Android SDK; exact Maven coordinates verified, not assumed).
+5. Naming/branding of the virtual cameras and the product.
