@@ -125,6 +125,9 @@ func newSession(id string, m *Manager) (*Session, error) {
 			if s.Stats.Nalus.Add(1) == 1 {
 				log.Printf("session %s: first NAL received (type %d)", s.ID, nalu[0]&0x1f)
 			}
+			if s.Stats.Nalus.Load()%250 == 0 {
+				log.Printf("session %s: rx=%d rxbytes=%d nals=%d", s.ID, s.Stats.RxPackets.Load(), s.Stats.RxBytes.Load(), s.Stats.Nalus.Load())
+			}
 			if err := dec.WriteNAL(nalu); err != nil {
 				return
 			}

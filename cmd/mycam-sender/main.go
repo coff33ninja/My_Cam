@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -87,6 +88,8 @@ func main() {
 		log.Fatalf("peer connection: %v", err)
 	}
 	defer pc.Close()
+
+	connected := make(chan struct{})
 
 	track, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: h264Codec},
@@ -183,6 +186,9 @@ func main() {
 
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		log.Printf("peer state: %s", st)
+		if st == webrtc.PeerConnectionStateConnected {
+			close(connected)
+		}
 	})
 
 	// 4. Offer, then relay answer + remote ICE in a background loop.
@@ -223,7 +229,11 @@ func main() {
 		}
 	}()
 
-	// 5. Generate H.264 test frames with ffmpeg and stream them.
+	// 5. Generate H.264 test frames with ffmpeg and stream them. Wait for the
+	// peer connection to be established first: samples written before the
+	// media path is live are dropped, and losing the very first SPS/PPS/IDR
+	// stalls the decoder until the next keyframe.
+	<-connected
 	ff := exec.Command("ffmpeg",
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi",
@@ -257,6 +267,7 @@ func main() {
 	frameDur := time.Second / time.Duration(*fps)
 	var buf []byte
 	var firstSample sync.Once
+	var nSamples, nBytes atomic.Int64
 	flush := func() {
 		if len(buf) == 0 {
 			return
@@ -265,6 +276,11 @@ func main() {
 			log.Printf("write sample: %v", err)
 		} else {
 			firstSample.Do(func() { log.Printf("first media sample written") })
+		}
+		nSamples.Add(1)
+		nBytes.Add(int64(len(buf)))
+		if nSamples.Load()%50 == 0 {
+			log.Printf("sender: samples=%d bytes=%d", nSamples.Load(), nBytes.Load())
 		}
 		buf = nil
 	}
