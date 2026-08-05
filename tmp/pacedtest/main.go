@@ -92,7 +92,7 @@ func main() {
 				"-i", "pipe:0",
 			}
 		}
-		if mode == "dbg" {
+		if mode == "dbg" || mode == "shimdbg" {
 			decArgs = []string{
 				"-hide_banner", "-loglevel", "debug",
 				"-probesize", "32", "-analyzeduration", "0",
@@ -211,7 +211,7 @@ func main() {
 		buf = nil
 	}
 
-	shim := mode == "shim" || mode == "shim2"
+	shim := mode == "shim" || mode == "shim2" || mode == "shimdbg"
 	shimPeriod := time.Millisecond * 100
 	if mode == "shim2" {
 		shimPeriod = time.Millisecond * 200
@@ -220,6 +220,12 @@ func main() {
 	if shim {
 		shimTick = time.NewTicker(shimPeriod)
 		defer shimTick.Stop()
+	}
+	var dumpFile *os.File
+	dumpDone := false
+	if shim {
+		dumpFile, _ = os.Create("E:\\SCRIPTS\\Servers\\My_Cam\\data\\harness.nals.bin")
+		defer dumpFile.Close()
 	}
 
 	finishAt := time.Now().Add(8 * time.Second)
@@ -254,6 +260,10 @@ func main() {
 		}
 		buf = append(buf, startCode...)
 		buf = append(buf, nal.Data...)
+		if dumpFile != nil && !dumpDone && len(buf) >= 8000 {
+			dumpFile.Write(buf)
+			dumpDone = true
+		}
 		if typ == 5 && firstWrite.IsZero() {
 			firstWrite = time.Now()
 			firstWriteNano.Store(firstWrite.UnixNano() - start.UnixNano())

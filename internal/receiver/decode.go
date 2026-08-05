@@ -78,7 +78,7 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 	scaled := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d", w, h, w, h, fps)
 
 	dec := exec.Command("ffmpeg",
-		"-hide_banner", "-loglevel", "error",
+		"-hide_banner", "-loglevel", "debug",
 		"-probesize", "32", "-analyzeduration", "0",
 		"-f", "h264",
 		"-i", "pipe:0",
@@ -100,7 +100,8 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 		"-f", "mjpeg",
 		"pipe:1",
 	)
-	dec.Stderr = os.Stderr
+	decStderr, _ := os.Create("E:\\SCRIPTS\\Servers\\My_Cam\\data\\dec1.err.log")
+	dec.Stderr = decStderr
 	enc.Stderr = os.Stderr
 
 	decIn, err := dec.StdinPipe()
@@ -177,6 +178,7 @@ func (d *H264Decoder) feedLoop() {
 			firstFlush = false
 			log.Printf("vcam: feed shim first flush at %v (%d bytes)", time.Since(d.createdAt).Round(time.Millisecond), len(buf))
 		}
+		log.Printf("vcam: flush %d bytes at %v", len(buf), time.Since(d.createdAt).Round(time.Millisecond))
 		for len(buf) > 0 {
 			n, err := d.stdin.Write(buf)
 			if err != nil {
