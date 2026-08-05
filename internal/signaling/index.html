@@ -35,6 +35,8 @@
   .ctrl button { padding: 5px 10px; font-size: 12px; background: #1f2937; border: 1px solid #2a323c; }
   .ctrl button:hover { background: #374151; }
   .cap { font-size: 12px; color: #8a94a0; font-family: monospace; margin-top: 8px; }
+  #diag { font-size: 12px; color: #b6c2cf; font-family: monospace; white-space: pre-wrap; margin-top: 10px; line-height: 1.5; }
+  .verifyout { font-size: 12px; color: #9ecbff; font-family: monospace; margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -56,6 +58,12 @@
 <div class="card">
   <div class="muted">Active sources</div>
   <div id="sources"></div>
+</div>
+
+<div class="card">
+  <button onclick="runDiag()">Run PC self-test</button>
+  <div class="muted" style="margin-top:8px">Checks ffmpeg, virtual camera ring, CPU/RAM, data disk, and network adapters.</div>
+  <div id="diag"></div>
 </div>
 
 <script>
@@ -116,7 +124,9 @@ async function refreshSources() {
       '<button onclick="sendCmd(\'' + s.id + '\', set_source_front)">Front</button>' +
       '<button onclick="sendCmd(\'' + s.id + '\', set_quality_720p)">720p</button>' +
       '<button onclick="sendCmd(\'' + s.id + '\', set_quality_1080p)">1080p</button>' +
-      '</div>';
+      '<button onclick="verify(\'' + s.id + '\')">Verify link</button>' +
+      '</div>' +
+      '<div class="verifyout" id="verify-' + s.id + '"></div>';
     const img = document.createElement('img');
     img.src = '/preview/' + s.id + '/stream.mjpeg';
     img.alt = 'live preview';
@@ -147,6 +157,45 @@ async function sendCmd(id, cmd) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cmd),
   });
+}
+
+async function runDiag() {
+  const el = document.getElementById('diag');
+  el.textContent = 'running self-test...';
+  const res = await fetch('/api/diagnostics');
+  const d = await res.json();
+  const lines = [
+    'OS: ' + d.os,
+    'CPU: ' + d.cpu.name + ' (' + d.cpu.threads + ' threads)',
+    'RAM: ' + d.ram.total_gb.toFixed(1) + ' GB total, ' + d.ram.available_gb.toFixed(1) + ' GB available',
+    'decode tier (estimate): ' + d.decode_tier,
+    'ffmpeg: ' + (d.ffmpeg.found ? d.ffmpeg.path + ' (' + d.ffmpeg.version + ')' : 'MISSING: ' + d.ffmpeg.err),
+    'vcam ring: ' + (d.vcam.ok ? 'OK' : 'FAILED: ' + d.vcam.err),
+    'disk ' + d.disk.path + ': ' + d.disk.free_gb.toFixed(1) + ' GB free',
+    'adapters:',
+    ...d.nics.map(n => '  ' + n.name + ': ' + (n.up ? 'up' : 'down') +
+      (n.tx_mbps ? ' @ ' + n.tx_mbps + ' Mbps' : '') + (n.ips.length ? ' ' + n.ips.join(', ') : '')),
+    'VERDICT: ' + d.verdict.toUpperCase(),
+    ...d.issues.map(i => '  issue: ' + i),
+  ];
+  el.textContent = lines.join('\n');
+}
+
+async function verify(id) {
+  const el = document.getElementById('verify-' + id);
+  el.textContent = 'verifying...';
+  const res = await fetch('/api/sources/' + id + '/verify', { method: 'POST' });
+  const v = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    el.textContent = 'verify failed: ' + (v.error || res.status);
+    return;
+  }
+  el.textContent = 'OK rtt=' + v.rtt_ms + 'ms | phone fps=' + v.phone_fps.toFixed(1) +
+    ' | bitrate=' + v.phone_bitrate +
+    ' | rx=' + fmtBytes(v.rx_bytes) +
+    ' | throughput=' + v.throughput_mbps.toFixed(1) + ' Mbps' +
+    ' | elapsed=' + v.elapsed_ms + 'ms' +
+    (v.errors ? ' | errors=' + v.errors : '');
 }
 
 refreshSources();

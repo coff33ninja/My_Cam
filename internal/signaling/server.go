@@ -15,6 +15,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/mycam/mycam/internal/control"
+	"github.com/mycam/mycam/internal/diag"
 	"github.com/mycam/mycam/internal/receiver"
 	"github.com/mycam/mycam/internal/store"
 )
@@ -38,12 +39,21 @@ type Server struct {
 	lanIP   string
 	port    int
 
+	// dataDir is where profile/diagnostic data lives, used by the self-test
+	// for its disk-space check.
+	dataDir string
+
 	mu      sync.Mutex
 	pairing *Pairing
 }
 
 func New(manager *receiver.Manager, st *store.Store, lanIP string, port int) *Server {
 	return &Server{manager: manager, store: st, lanIP: lanIP, port: port}
+}
+
+// SetDataDir configures the directory used for the self-test disk check.
+func (s *Server) SetDataDir(dir string) {
+	s.dataDir = dir
 }
 
 // Handler builds the HTTP route table.
@@ -56,6 +66,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/ws", s.handleWS)
 	mux.HandleFunc("/api/sources", s.handleSources)
 	mux.HandleFunc("/api/sources/", s.handleSourceControl)
+	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
 	mux.HandleFunc("/preview/", s.handlePreview)
 	return mux
 }
@@ -195,15 +206,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 	type sourceInfo struct {
-		ID          string                  `json:"id"`
-		State       string                  `json:"state"`
-		Codec       string                  `json:"codec"`
-		Bytes       int64                   `json:"bytes"`
-		Packets     int64                   `json:"packets"`
-		Nalus       int64                   `json:"nalus"`
-		Frames      int64                   `json:"frames"`
-		ControlOpen bool                    `json:"control_open"`
-		Device      string                  `json:"device,omitempty"`
+		ID          string                    `json:"id"`
+		State       string                    `json:"state"`
+		Codec       string                    `json:"codec"`
+		Bytes       int64                     `json:"bytes"`
+		Packets     int64                     `json:"packets"`
+		Nalus       int64                     `json:"nalus"`
+		Frames      int64                     `json:"frames"`
+		ControlOpen bool                      `json:"control_open"`
+		Device      string                    `json:"device,omitempty"`
 		Capability  *control.CapabilityReport `json:"capability,omitempty"`
 	}
 	list := make([]sourceInfo, 0)
@@ -231,6 +242,12 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(list)
 }
 
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	rep := diag.RunPC(s.dataDir)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(rep)
+}
+
 // handleSourceControl forwards a control command to a session's phone over
 // the RTCDataChannel. POST /api/sources/{id}/control with a JSON body:
 //
@@ -239,12 +256,18 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 //	{"type":"set_quality","params":{"width":1920,"height":1080,"fps":30,"bitrate":4000000}}
 //	{"type":"set_zoom","params":{"zoom":2}}
 //	{"type":"set_audio","params":{"on":true}}
+//
+// POST /api/sources/{id}/verify runs the E2E handshake instead.
 func (s *Server) handleSourceControl(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/sources/")
+	if strings.HasSuffix(id, "/verify") {
+		s.handleSourceVerify(w, r, strings.TrimSuffix(id, "/verify"))
+		return
+	}
 	id = strings.TrimSuffix(id, "/control")
 	sess := s.manager.Get(id)
 	if sess == nil {
@@ -262,6 +285,41 @@ func (s *Server) handleSourceControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]any{"sent": true, "type": req.Type})
+}
+
+// handleSourceVerify runs the E2E handshake against a connected phone and
+// returns the measured round-trip and throughput (SPEC §15.2).
+func (s *Server) handleSourceVerify(w http.ResponseWriter, r *http.Request, id string) {
+	sess := s.manager.Get(id)
+	if sess == nil {
+		http.NotFound(w, r)
+		return
+	}
+	req := control.SystemCheck{Width: 1920, Height: 1080, FPS: 30, Samples: 60}
+	if r.Body != nil {
+		var body control.SystemCheck
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			if body.Width > 0 {
+				req.Width = body.Width
+			}
+			if body.Height > 0 {
+				req.Height = body.Height
+			}
+			if body.FPS > 0 {
+				req.FPS = body.FPS
+			}
+			if body.Samples > 0 {
+				req.Samples = body.Samples
+			}
+		}
+	}
+	res, err := sess.Verify(req, 8*time.Second)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusGatewayTimeout)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(res)
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {

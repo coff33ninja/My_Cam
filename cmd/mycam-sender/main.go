@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -166,6 +168,10 @@ func main() {
 			var p control.SetAudio
 			_ = m.ParamsTo(&p)
 			log.Printf("control: set_audio on=%v", p.On)
+		case control.TypeSystemCheck:
+			var p control.SystemCheck
+			_ = m.ParamsTo(&p)
+			go runSystemCheck(dc, p)
 		default:
 			log.Printf("control: unsupported message %q", m.Type)
 		}
@@ -314,4 +320,54 @@ func mustJSON(v any) string {
 		return "{}"
 	}
 	return string(b)
+}
+
+// runSystemCheck answers the PC's E2E handshake (SPEC §5): encode Samples
+// frames at the requested resolution with the same ffmpeg/libx264 settings as
+// the live stream, measure fps and bitrate, and report the result. Runs on a
+// short-lived probe that does not disturb the streaming encoder.
+func runSystemCheck(dc *webrtc.DataChannel, p control.SystemCheck) {
+	if p.Width <= 0 {
+		p.Width = 1280
+	}
+	if p.Height <= 0 {
+		p.Height = 720
+	}
+	if p.FPS <= 0 {
+		p.FPS = 30
+	}
+	if p.Samples <= 0 {
+		p.Samples = 30
+	}
+	started := time.Now().UnixMilli()
+	cmd := exec.Command("ffmpeg",
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi",
+		"-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", p.Width, p.Height, p.FPS),
+		"-c:v", "libx264",
+		"-preset", "veryfast",
+		"-tune", "zerolatency",
+		"-frames:v", strconv.Itoa(p.Samples),
+		"-f", "h264", "pipe:1",
+	)
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	t0 := time.Now()
+	runErr := cmd.Run()
+	elapsed := time.Since(t0)
+
+	res := control.SystemCheckResult{OK: runErr == nil, StartedMS: started, Codec: "h264"}
+	if runErr != nil {
+		res.Errors = errb.String()
+	} else if elapsed > 0 {
+		res.EncodeFPS = float64(p.Samples) / elapsed.Seconds()
+		res.Bitrate = int64(float64(out.Len()) * 8 / elapsed.Seconds())
+	}
+	data, _ := json.Marshal(control.Msg{Type: control.TypeSystemCheckResult, CheckResult: &res, TS: time.Now().UnixMilli()})
+	if err := dc.SendText(string(data)); err != nil {
+		log.Printf("control: system_check result send: %v", err)
+	}
+	log.Printf("control: system_check %dx%d@%d %d frames -> ok=%v fps=%.1f bitrate=%d",
+		p.Width, p.Height, p.FPS, p.Samples, res.OK, res.EncodeFPS, res.Bitrate)
 }

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 
 	"github.com/mycam/mycam/internal/receiver"
 	"github.com/mycam/mycam/internal/signaling"
@@ -44,6 +45,9 @@ func main() {
 	port = &ln.Addr().(*net.TCPAddr).Port
 
 	srv := signaling.New(manager, st, *host, *port)
+	if dir, err := filepath.Abs(filepath.Dir(*dbPath)); err == nil {
+		srv.SetDataDir(dir)
+	}
 	log.Printf("My_Cam PC companion listening on %s:%d (advertised as %s)", *host, *port, *host)
 	if err := http.Serve(ln, srv.Handler()); err != nil {
 		log.Fatal(err)

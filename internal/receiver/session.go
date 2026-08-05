@@ -57,6 +57,10 @@ type Session struct {
 
 	control *ControlChannel
 
+	// verifyPending, when non-nil, receives the next system_check_result so
+	// Session.Verify can await the handshake reply. Guarded by mu.
+	verifyPending chan *control.SystemCheckResult
+
 	// Report holds the latest phone capability report, guarded by mu.
 	report *control.CapabilityReport
 
@@ -204,6 +208,19 @@ func newSession(id string, m *Manager) (*Session, error) {
 				ThermalState: t.ThermalState,
 				EncodeFPS:    t.EncodeFPS,
 			})
+		}, func(r *control.SystemCheckResult) {
+			if r == nil {
+				return
+			}
+			s.mu.Lock()
+			done := s.verifyPending
+			s.mu.Unlock()
+			if done != nil {
+				select {
+				case done <- r:
+				default:
+				}
+			}
 		})
 		ch := s.control
 		s.mu.Unlock()
@@ -268,6 +285,76 @@ func (s *Session) SendCommand(m control.Msg) error {
 		return fmt.Errorf("session %s: control channel not open", s.ID)
 	}
 	return ch.Command(m)
+}
+
+// VerifyResult reports one E2E handshake verification run.
+type VerifyResult struct {
+	OK             bool    `json:"ok"`
+	RTTMS          int64   `json:"rtt_ms"`
+	PhoneFPS       float64 `json:"phone_fps"`
+	PhoneBitrate   int64   `json:"phone_bitrate"`
+	PhoneCodec     string  `json:"phone_codec"`
+	ElapsedMS      int64   `json:"elapsed_ms"`
+	RxBytes        int64   `json:"rx_bytes"`
+	ThroughputMbps float64 `json:"throughput_mbps"`
+	Errors         string  `json:"errors,omitempty"`
+}
+
+// Verify runs the E2E handshake (SPEC §15.2): it sends a system_check to the
+// phone, waits for the probe result within timeout, and reports the measured
+// round-trip time plus video bytes received during the window as a live
+// throughput estimate. OK mirrors the phone's probe success.
+func (s *Session) Verify(req control.SystemCheck, timeout time.Duration) (*VerifyResult, error) {
+	ch := s.Control()
+	if ch == nil || !ch.Open() {
+		return nil, fmt.Errorf("session %s: control channel not open", s.ID)
+	}
+	done := make(chan *control.SystemCheckResult, 1)
+	s.mu.Lock()
+	s.verifyPending = done
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.verifyPending = nil
+		s.mu.Unlock()
+	}()
+
+	params, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	rxStart := s.Stats.RxBytes.Load()
+	start := time.Now()
+	if err := s.SendCommand(control.Msg{Type: control.TypeSystemCheck, Params: params}); err != nil {
+		return nil, err
+	}
+	var res *control.SystemCheckResult
+	select {
+	case res = <-done:
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("session %s: system check timed out after %v", s.ID, timeout)
+	}
+	elapsed := time.Since(start)
+	rx := s.Stats.RxBytes.Load() - rxStart
+	var mbps float64
+	if elapsed > 0 {
+		mbps = float64(rx) * 8 / elapsed.Seconds() / 1e6
+	}
+	var rtt int64
+	if res.StartedMS > 0 {
+		rtt = time.Now().UnixMilli() - res.StartedMS
+	}
+	return &VerifyResult{
+		OK:             res.OK,
+		RTTMS:          rtt,
+		PhoneFPS:       res.EncodeFPS,
+		PhoneBitrate:   res.Bitrate,
+		PhoneCodec:     res.Codec,
+		ElapsedMS:      elapsed.Milliseconds(),
+		RxBytes:        rx,
+		ThroughputMbps: mbps,
+		Errors:         res.Errors,
+	}, nil
 }
 
 // HandleOffer accepts the remote SDP offer and returns the local answer.

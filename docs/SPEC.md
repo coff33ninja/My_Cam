@@ -119,8 +119,17 @@ The product is camera-first. It does one thing and does it well.
 | Phone → PC | `telemetry` | battery, temperature, Wi-Fi RSSI, encode stats |
 | Phone → PC | `stream_event` | started / stopped / error / throttled |
 | Phone → PC | `probe_result` | result of a settings probe attempt |
+| PC → Phone | `system_check` | ask the phone to run a short encode probe (width/height/fps/samples) |
+| Phone → PC | `system_check_result` | probe outcome: ok, measured fps, bitrate, codec, start timestamp |
 | Both | `ping` / `pong` | keepalive + RTT |
 | Both | `error` | structured failure info |
+
+**E2E handshake (link verification):** `system_check` asks the phone to encode
+a short burst at a requested resolution with its real encoder and reply
+`system_check_result` with measured fps + bitrate and a start timestamp. The PC
+times the round trip and, together with video bytes received during the window,
+reports live RTT and throughput. This powers the dashboard's "Verify link"
+button and the phone's in-app connection test (user-facing on both ends, §15).
 
 ## 6. Reconnect & resilience
 
@@ -259,6 +268,8 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 - [ ] Phone app streams at the negotiated quality (up to 4K on capable hardware/network); the PC sustains it and only downgrades the source when congestion/loss/thermal/hardware feedback demands it
 - [ ] Disconnect (app killed, Wi-Fi off) and reconnect behaves correctly
 - [x] Capability report is exchanged and the device profile is persisted to SQLite
+- [x] PC self-test reports ffmpeg/vcam/CPU/RAM/disk/adapters with a verdict (SPEC §15.1)
+- [x] E2E handshake verifies a connected phone from the dashboard: RTT, encode fps, bitrate, throughput (SPEC §15.2)
 
 ### Phase 2 — Virtual camera & audio
 - [ ] "Phone Camera" appears as a selectable camera in Discord/OBS/Teams without OBS running
@@ -298,3 +309,36 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 
 4. Android transport SDK artifact (WebRTC Android SDK; exact Maven coordinates verified, not assumed).
 5. Naming/branding of the virtual cameras and the product.
+
+## 15. Diagnostics & verification
+
+Both ends get user-facing health checks: a PC self-test and a phone↔PC
+end-to-end handshake.
+
+### 15.1 PC self-test (dashboard "Run PC self-test", `GET /api/diagnostics`)
+
+`internal/diag` measures what the pipeline actually depends on:
+
+- **ffmpeg** on PATH + version (the decode pipeline's sole external binary)
+- **virtual camera ring:** create + write a throwaway frame (distinct ring name — the live feed is never touched)
+- **CPU** name + logical threads, **RAM** total + available
+- **data-disk** free space
+- **network adapters:** link state, nominal link speed, addresses
+
+Plus a `decode_tier` estimate from thread count (a floor, not a ceiling) and a
+verdict — `pass` / `warn` / `fail` — with a list of issues. Nominal adapter
+speed is reported for information only; the real budget is the measured
+handshake / congestion-control figures (§7.2), never the label.
+
+### 15.2 E2E handshake (dashboard "Verify link", `POST /api/sources/{id}/verify`)
+
+1. PC sends `system_check` over the data channel (default 1080p30, 60 frames).
+2. Phone encodes the probe burst with its real encoder and replies
+   `system_check_result` with measured fps + bitrate and a start timestamp.
+3. PC reports: probe ok?, round-trip time, phone encode fps, bitrate, codec,
+   and video throughput measured during the window (`RxBytes · 8 / elapsed`).
+
+Failures (no control channel, timeout, probe error) are surfaced in the result
+rather than silently skipped, so a phone that cannot sustain the link is caught
+before a session degrades unexpectedly. The Android app mirrors the dashboard
+with an in-app "test connection" view (Phase 4).

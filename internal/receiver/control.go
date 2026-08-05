@@ -12,19 +12,20 @@ import (
 // ControlChannel is the phone's RTCDataChannel ("control"). All frames are
 // JSON per docs/SPEC.md §5.
 type ControlChannel struct {
-	mu         sync.Mutex
-	dc         *webrtc.DataChannel
-	open       bool
-	onCommand  func(*control.Msg)             // PC -> phone commands set by the server
-	onReport   func(*control.CapabilityReport) // phone -> PC capability hook
-	onTelemetry func(*control.Telemetry)       // phone -> PC telemetry hook
+	mu            sync.Mutex
+	dc            *webrtc.DataChannel
+	open          bool
+	onCommand     func(*control.Msg)               // PC -> phone commands set by the server
+	onReport      func(*control.CapabilityReport)  // phone -> PC capability hook
+	onTelemetry   func(*control.Telemetry)         // phone -> PC telemetry hook
+	onCheckResult func(*control.SystemCheckResult) // phone -> PC handshake reply hook
 }
 
 // newControlChannel wraps the data channel and routes inbound phone->PC
-// messages. It also answers ping, records capability reports, and forwards
-// telemetry to the adaptive quality engine.
-func newControlChannel(dc *webrtc.DataChannel, onReport func(*control.CapabilityReport), onTelemetry func(*control.Telemetry)) *ControlChannel {
-	c := &ControlChannel{dc: dc, onReport: onReport, onTelemetry: onTelemetry}
+// messages. It also answers ping, records capability reports, forwards
+// telemetry to the adaptive quality engine, and delivers handshake results.
+func newControlChannel(dc *webrtc.DataChannel, onReport func(*control.CapabilityReport), onTelemetry func(*control.Telemetry), onCheckResult func(*control.SystemCheckResult)) *ControlChannel {
+	c := &ControlChannel{dc: dc, onReport: onReport, onTelemetry: onTelemetry, onCheckResult: onCheckResult}
 	dc.OnOpen(func() {
 		c.mu.Lock()
 		c.open = true
@@ -58,6 +59,15 @@ func newControlChannel(dc *webrtc.DataChannel, onReport func(*control.Capability
 			}
 			log.Printf("control: telemetry battery=%d%% rssi=%d",
 				m.Telemetry.Battery, m.Telemetry.WiFiRSSI)
+		case control.TypeSystemCheckResult:
+			if m.CheckResult == nil {
+				return
+			}
+			if c.onCheckResult != nil {
+				c.onCheckResult(m.CheckResult)
+			}
+			log.Printf("control: system_check_result ok=%v fps=%.1f",
+				m.CheckResult.OK, m.CheckResult.EncodeFPS)
 		default:
 			// Future phone->PC messages (stream_event, probe_result, ...)
 			// land here; the server can route them to a store.
