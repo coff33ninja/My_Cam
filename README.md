@@ -1,0 +1,176 @@
+# My_Cam — Wireless Camera Bridge
+
+One Android phone acts as a wireless camera for a Windows PC: the phone
+streams its camera over local Wi-Fi, the PC exposes it as a virtual camera
+alongside the PC's own webcam, and phone + PC cameras can run simultaneously —
+individually or composited into one feed.
+
+Camera-first, local-first. The full contract is in `docs/SPEC.md`.
+
+## Status
+
+The PC side is the entire current implementation. `mycam-sender` (an x264 test
+pattern over WebRTC) stands in for the Android app, which does not exist yet
+(`android/app` is an empty placeholder).
+
+What works today, verified live:
+
+- End-to-end LAN pipeline: x264 → WebRTC → ffmpeg decode → YUY2 shared ring →
+  MJPEG preview + dashboard. First-frame latency ~616 ms, sustained ~29 fps.
+- Native DirectShow virtual camera filter and Media Foundation virtual camera,
+  both reading the live ring (see [Virtual camera](#virtual-camera)).
+- A standby idle feed: with no phone connected, the ring carries a live test
+  card (SMPTE bars, status text, clock, pairing QR) instead of black, and a
+  session hands over to/from it automatically.
+
+## Architecture
+
+```
+              ANDROID PHONE                        WINDOWS PC
+   CameraX / Camera2 capture                 Dashboard (web UI, QR, stats)
+          │                                          ▲
+   H.264/H.265 hardware encoder                      │
+          │                                          │
+   WebRTC peer ────────────────►  ReceiverService (Pion WebRTC, multi-peer)
+          │  (H.264 + Opus +                        │
+          │   DataChannel control)                  │
+          │                          ┌──────────────┴──────────────┐
+          │                          ▼                            ▼
+   Capability report ──►      CapabilityEngine             Compositor
+                                (profile DB,                (single feed,
+                                 recommendations,            layouts)
+                                 self-learning)
+                                             │
+                                             ▼
+                                      VirtualCamOutput
+                                (v1: MF / DirectShow,
+                                 fallback: preview/URL)
+```
+
+The PC pipeline is a chain of swappable modules — receiver, signaling,
+capability, compositor, virtualcam — so a phone streams to the receiver, the
+receiver decodes and publishes YUY2 frames into a named shared-memory ring
+(`MyCamVcam`), and the native virtual camera backends consume that ring.
+
+## Repo layout
+
+| Path | What it is |
+| --- | --- |
+| `cmd/mycam` | PC companion: receiver + signaling + dashboard + diagnostics |
+| `cmd/mycam-sender` | Test-pattern sender (stands in for the Android app) |
+| `internal/receiver` | WebRTC sessions, ffmpeg decode, ring publish, standby idle feed |
+| `internal/signaling` | HTTP/WebSocket server: pairing tokens, QR, SDP relay, control API |
+| `internal/virtualcam` | `MyCamVcam` ring, test-card renderer, ring C header contract |
+| `internal/quality` | Adaptive quality engine (sustain-first, downgrade-last) |
+| `internal/store` | SQLite device profiles + session-learning logs |
+| `internal/control` | Control-channel message types + capability report |
+| `internal/diag` | Dashboard self-test (ffmpeg, vcam ring, CPU/RAM/disk/adapters) |
+| `vcam-filter` | DirectShow virtual camera filter (C++, MSVC) |
+| `vcam-mf` | Media Foundation virtual camera backend (C++, MSVC) |
+| `scripts` | Build + verification scripts |
+| `docs` | Spec, ADRs, findings |
+
+## Quick start
+
+```powershell
+# PC companion (auto port, auto LAN IP) — prints the dashboard URL + pairing QR
+go run ./cmd/mycam
+
+# Test-pattern sender against it
+go run ./cmd/mycam-sender -url http://127.0.0.1:<port>
+
+# Build a release binary
+go build -o bin\mycam.exe ./cmd/mycam
+```
+
+Requires Windows 10/11, Go 1.26+, and `ffmpeg` on PATH (the decode pipeline's
+sole external binary). The native virtual camera backends additionally require
+MSVC — Visual Studio 2022 (Community is fine) with the Desktop C++ workload and
+a Windows 10/11 SDK (10.0.26100.0 verified).
+
+## Virtual camera
+
+Two native backends consume the `MyCamVcam` ring, so no OBS installation is
+needed:
+
+- `vcam-filter` — DirectShow capture-source filter ("MyCam Camera"), enumerated
+  by OBS (win-dshow) and Discord.
+- `vcam-mf` — Media Foundation virtual camera via `MFCreateVirtualCamera`,
+  enumerated by Teams, Chromium, and the Camera app.
+
+Ring consumers open the mapping read-write so the interlocked load protocol can
+run (ADR-004).
+
+### Build & register
+
+```powershell
+# DirectShow filter
+powershell -File scripts/build-vcam.ps1          # -Debug for a debug build
+regsvr32 vcam-filter\build\mycamfilter.ax        # register per-user, no admin
+regsvr32 /u vcam-filter\build\mycamfilter.ax     # unregister
+
+# Media Foundation source DLL
+powershell -File scripts/build-vcam-mf.ps1       # -Debug for a debug build
+#   output: vcam-mf\build\mycamsource.dll
+#   registration is machine-wide (HKLM, UAC prompt) — see verify-vcam-mf.ps1
+```
+
+`scripts/build-vcam.ps1` also compiles the vendored DirectShow base classes
+into `strmbase.lib` on first run (cached afterwards). Both DLLs link the static
+CRT (`/MT`) so they are self-contained inside the consumer process.
+
+### One-time prerequisites (camera-less machines)
+
+The Windows Camera Frame Server service must be running, or
+`IMFVirtualCamera::Start` fails with `ERROR_PATH_NOT_FOUND`. It is usually
+Stopped/Manual on machines without a physical camera:
+
+```powershell
+Start-Service FrameServer
+Start-Service FrameServerMonitor
+```
+
+The MF source CLSID must be registered machine-wide (HKLM): FrameServer runs as
+`NT AUTHORITY\LocalService`, which only sees machine-wide COM classes. The
+verify script does this for you via an elevated regsvr32.
+
+## Scripts
+
+| Script | What it does |
+| --- | --- |
+| `scripts/build-vcam.ps1` | Builds the DirectShow filter → `vcam-filter\build\mycamfilter.ax`. Flags: `-Debug` |
+| `scripts/build-vcam-mf.ps1` | Builds the MF media source → `vcam-mf\build\mycamsource.dll`. Flags: `-Debug` |
+| `scripts/verify-vcam.ps1` | One-command DirectShow verification: builds + per-user registers the filter, builds the Go ring producer (`tmp\ringwriter.exe`) and the frame-flow harness (`smoketest.exe`), starts the producer, runs the harness (filter→renderer graph, ≥75 frames in 3s, non-black ring content), reports PASS/FAIL. Flags: `-Build`, `-KeepProducer` |
+| `scripts/verify-vcam-mf.ps1` | One-command MF verification: builds the source DLL, registers its CLSID machine-wide (elevated, UAC), registers + activates the "MyCam Camera" device via `MFCreateVirtualCamera`, builds and runs the in-process harness (`mf-smoketest.exe`, 12 full 1280×720 YUY2 frames), reports PASS/FAIL. Device is left registered for real-app checks. Flags: `-Build`, `-KeepProducer`, `-RemoveDevice` |
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\verify-vcam.ps1
+powershell -ExecutionPolicy Bypass -File scripts\verify-vcam-mf.ps1
+```
+
+Both verify scripts exit nonzero on failure. The DirectShow harness requires
+the filter to be registered; the MF harness verifies the full
+`IMFMediaSourceEx`/`IMFGetService`/`IKsControl`/`IMFSampleAllocatorControl`
+contract, stream attributes, presentation descriptor, and real ring content.
+
+## Tests
+
+```powershell
+go test ./internal/...     # unit + ring/renderer tests
+go vet ./internal/...
+```
+
+Native smoke tests run as part of the verification scripts above
+(`vcam-filter/tests/smoketest.cpp`, `vcam-mf/tests/mf-smoketest.cpp`).
+
+## Docs
+
+| Doc | Purpose |
+| --- | --- |
+| `docs/SPEC.md` | The contract: goal, architecture, transport, virtual camera strategy, acceptance criteria |
+| `docs/ADR-001-go-pion-stack.md` | Go + Pion WebRTC decision |
+| `docs/ADR-002-native-virtual-camera.md` | Two user-mode backends, no kernel driver; consumer matrix |
+| `docs/ADR-003-high-res-sources-downscaled-output.md` | No input resolution ceiling; bounded output target |
+| `docs/ADR-004-directshow-ring-readwrite-mapping.md` | Ring mapping + multi-producer rules |
+| `docs/FINDINGS_phase1.md` | First-frame latency investigation |
+| `docs/STATUS.md` | Living status tracker — what exists, what's next |
