@@ -78,6 +78,10 @@ receiver decodes and publishes YUY2 frames into a named shared-memory ring
 ```powershell
 # PC companion (auto port, auto LAN IP) — prints the dashboard URL + pairing QR
 go run ./cmd/mycam
+#   The pairing QR code is shown in two places:
+#     - the camera feed itself (standby test card, via the virtual camera), and
+#     - the pairing/dashboard web page, e.g. http://localhost:5473/
+#   (the port is auto-assigned and printed at startup)
 
 # Test-pattern sender against it
 go run ./cmd/mycam-sender -url http://127.0.0.1:<port>
@@ -102,9 +106,11 @@ Or manually: `cd android` then `.\gradlew.bat :app:assembleDebug --no-daemon --n
 and `adb install -r app\build\outputs\apk\debug\app-debug.apk`.
 
 Requires JDK 17/21 and the Android SDK 35 (`android/local.properties` →
-`sdk.dir`). The project Gradle wrapper is pinned to 8.10.2. Open the app, point
-at the PC's pairing QR, or open a `mycam://pair?...` link. Device verification
-is pending (see `docs/STATUS.md`).
+`sdk.dir`). The project Gradle wrapper is pinned to 8.10.2. In the app, press
+the square **Scan QR** button and point at the PC's QR code (a scan frame
+appears over the preview), or open a `mycam://pair?...` link. The **PCs**
+settings screen stores multiple pairing targets so you can reconnect to any PC
+without re-scanning. Device verification is pending (see `docs/STATUS.md`).
 
 ## Virtual camera
 

@@ -1,12 +1,29 @@
 <resources>
     <string name="app_name">MyCam</string>
-    <string name="status_idle">Idle — point at the QR code to pair</string>
+    <string name="status_idle">Idle — press Scan QR to pair</string>
     <string name="status_pairing">Scanning QR code…</string>
     <string name="status_connecting">Connecting…</string>
     <string name="status_streaming">Streaming</string>
     <string name="status_error">Error: %1$s</string>
-    <string name="btn_pair">Pair</string>
+    <string name="btn_scan">Scan QR</string>
     <string name="btn_stop">Stop</string>
     <string name="btn_switch">Switch</string>
     <string name="btn_torch">Torch</string>
+    <string name="btn_settings">PCs</string>
+    <string name="scan_hint">Point at the QR code</string>
+    <string name="settings_title">PCs</string>
+    <string name="pcs_empty">No PCs saved yet.\nAdd the dashboard URL of a PC to reconnect without re-scanning.</string>
+    <string name="pc_connect">Connect</string>
+    <string name="pc_remove">Remove</string>
+    <string name="pcs_add_title">Add a PC</string>
+    <string name="pc_hint_name">Name (optional)</string>
+    <string name="pc_hint_host">Host / IP (e.g. 192.168.1.50)</string>
+    <string name="pc_hint_port">Port (e.g. 5473)</string>
+    <string name="pc_save">Save</string>
+    <string name="pc_cancel">Cancel</string>
+    <string name="pc_connecting">Connecting to %1$s…</string>
+    <string name="pc_connect_failed">Could not reach %1$s</string>
+    <string name="pc_err_host">Enter a host or IP</string>
+    <string name="pc_err_port">Enter a valid port (1–65535)</string>
+    <string name="pc_connect_error">Connection failed: %1$s</string>
 </resources>

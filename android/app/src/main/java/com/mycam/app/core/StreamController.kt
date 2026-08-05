@@ -16,6 +16,7 @@ import com.mycam.app.control.Params
 import com.mycam.app.pairing.QrScanner
 import com.mycam.app.probe.CapabilityProbe
 import com.mycam.app.probe.EncodeProbe
+import com.mycam.app.settings.PcConnector
 import com.mycam.app.signaling.PairingUri
 import com.mycam.app.signaling.SignalingClient
 import com.mycam.app.signaling.SignalingListener
@@ -30,6 +31,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.webrtc.IceCandidate
 
@@ -49,9 +51,17 @@ class StreamController private constructor(context: Context) {
     companion object {
         private const val TAG = "StreamController"
         private const val TELEMETRY_INTERVAL_MS = 2_000L
-        private const val DEFAULT_WIDTH = 1280
-        private const val DEFAULT_HEIGHT = 720
+        // Best-possible streaming resolution; the PC-side quality list degrades
+        // this via set_quality when needed. QR scanning stays at 720p to keep
+        // the pairing phase light.
+        private const val DEFAULT_WIDTH = 1920
+        private const val DEFAULT_HEIGHT = 1080
         private const val DEFAULT_FPS = 30
+        private const val SCAN_WIDTH = 1280
+        private const val SCAN_HEIGHT = 720
+        // Upper bound on the H.264 encoder so WebRTC's rate control only has
+        // to degrade for the actual transport, not the camera pipeline.
+        private const val DEFAULT_BITRATE_BPS = 10_000_000
 
         @Volatile
         private var instance: StreamController? = null
@@ -84,7 +94,6 @@ class StreamController private constructor(context: Context) {
 
     fun setLifecycleOwner(owner: LifecycleOwner?) {
         lifecycleOwner = owner
-        if (owner != null && previewView != null && state == State.IDLE) beginPairing()
     }
 
     fun addUi(listener: StreamUi) {
@@ -122,7 +131,6 @@ class StreamController private constructor(context: Context) {
 
     fun attach(previewView: PreviewView) {
         this.previewView = previewView
-        if (lifecycleOwner != null && state == State.IDLE) beginPairing()
     }
 
     fun detach() {
@@ -161,7 +169,7 @@ class StreamController private constructor(context: Context) {
         val pv = previewView ?: return
         val lo = lifecycleOwner ?: return
         scope.launch {
-            cameraController.bind(pv, lo, qrScanner, width, height, fps)
+            cameraController.bind(pv, lo, qrScanner, SCAN_WIDTH, SCAN_HEIGHT, DEFAULT_FPS)
         }
     }
 
@@ -181,6 +189,22 @@ class StreamController private constructor(context: Context) {
             return
         }
         mainHandler.post { beginConnect(pair) }
+    }
+
+    /**
+     * Reconnect to a previously saved PC (Settings screen): QR tokens are
+     * single-use, so request a fresh one over HTTP and connect with it.
+     */
+    fun connectToPc(host: String, port: Int, onResult: (Boolean) -> Unit) {
+        scope.launch {
+            val uri = withContext(Dispatchers.IO) { PcConnector.requestPairing(host, port) }
+            if (uri != null) {
+                beginConnect(uri)
+                onResult(true)
+            } else {
+                onResult(false)
+            }
+        }
     }
 
     private fun beginConnect(pair: PairingUri) {
@@ -297,6 +321,9 @@ class StreamController private constructor(context: Context) {
         if (pv != null && lo != null) {
             cameraController.setAnalysisResolution(pv, lo, wc.frameSink(), width, height, fps)
         }
+        // Cap the encoder at the negotiated ceiling; WebRTC rate control drops
+        // below it only when the transport actually can't keep up.
+        wc.setVideoMaxBitrate(DEFAULT_BITRATE_BPS)
         sendControl(CapabilityProbe.probe(appContext).toEnvelope().toString())
         sendControl(ControlMessages.streamEvent(EventTypes.STARTED).toString())
         startTelemetry(wc)
@@ -374,6 +401,16 @@ class StreamController private constructor(context: Context) {
     // ------------------------------------------------------------------
     // UI-facing actions
     // ------------------------------------------------------------------
+
+    /**
+     * Display rotation changed (orientation switch). Rebinds the camera so the
+     * encoded frames stay upright; portrait and landscape both stream crisp.
+     */
+    fun onDisplayRotation(rotation: Int) {
+        val pv = previewView ?: return
+        val lo = lifecycleOwner ?: return
+        cameraController.setRotation(pv, lo, currentConsumer(), rotation)
+    }
 
     fun toggleCamera() {
         val pv = previewView ?: return

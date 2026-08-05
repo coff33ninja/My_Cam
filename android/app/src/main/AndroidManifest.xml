@@ -29,9 +29,9 @@
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTask"
-            android:screenOrientation="portrait"
             android:theme="@style/Theme.Mycam">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -50,5 +50,10 @@
             android:name=".service.StreamService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
+
+        <activity
+            android:name=".settings.SettingsActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
     </application>
 </manifest>

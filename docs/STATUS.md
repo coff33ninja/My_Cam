@@ -44,10 +44,12 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 | `control` | `ControlMessage.kt`, `CapabilityReport.kt` | Envelope builder + all MsgTypes; capability_report / telemetry / system_check_result payloads — field-for-field mirror of `internal/control/{control,report}.go` |
 | `probe` | `CapabilityProbe.kt`, `EncodeProbe.kt` | Camera2 characteristics + MediaCodec enumeration (sizes `[w,h,fps]`, hardware_level, capabilities); standalone MediaCodec H.264 encode probe (synthetic motion frames) for the E2E handshake |
 | `pairing` | `QrScanner.kt` | ZXing planar-YUV decode of the pairing QR |
+| `ui` | `QrScanOverlayView.kt` | Square scan frame (scrim, corner brackets, animated scan line) drawn over the preview while PAIRING so scanning is unmistakable |
+| `settings` | `SettingsActivity.kt`, `PcStore.kt`, `PcConnector.kt` | Multi-PC support: persist host:port targets (SharedPreferences), connect to any saved PC by requesting a fresh token over `POST /api/pair/start` (QR tokens are single-use) |
 | `telemetry` | `DeviceTelemetry.kt` | battery %, battery temp (sticky battery broadcast), Wi-Fi RSSI, thermal state |
-| `core` | `StreamController.kt` | Orchestrator: pairing scan → WS signaling → WebRTC; control dispatch (set_source/torch/quality/zoom/audio, ping→pong, system_check); telemetry loop; stop/fail emit stream_event |
+| `core` | `StreamController.kt` | Orchestrator: QR scan → WS signaling → WebRTC (explicit, button-triggered); control dispatch (set_source/torch/quality/zoom/audio, ping→pong, system_check); telemetry loop; stop/fail emit stream_event |
 | `service` | `StreamService.kt` | Foreground `LifecycleService` (camera\|microphone), owns the camera lifecycle so capture survives the activity; notification with Stop action |
-| `MainActivity.kt` + `res/layout/activity_main.xml` | Preview full-screen, Pair/Switch/Torch/Stop, status text, `mycam://` deep link, runtime permissions (camera, mic, notifications) |
+| `MainActivity.kt` + `res/layout/activity_main.xml` | Preview full-screen, square **Scan QR** button, Switch/Torch/Stop, Settings gear, scan-frame overlay, status text, `mycam://` deep link, runtime permissions (camera, mic, notifications) |
 
 Build: `powershell -File scripts\build-android.ps1` (or `cd android && .\gradlew.bat :app:assembleDebug --no-daemon --no-watch-fs`) → `app/build/outputs/apk/debug/app-debug.apk` (~50 MB). Requires JDK 17/21 + Android SDK 35 (`local.properties` → `sdk.dir`).
 

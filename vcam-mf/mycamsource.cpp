@@ -334,6 +334,7 @@ MyCamMediaStream::MyCamMediaStream(MyCamMediaSource *pParent, DWORD dwStreamId)
       m_height(kDefaultHeight),
       m_fps(kDefaultFps),
       m_frameBytes(kDefaultWidth * 2 * kDefaultHeight) {
+    if (m_parent != nullptr) m_parent->AddRef();
     InitializeCriticalSection(&m_lock);
 }
 

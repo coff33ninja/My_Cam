@@ -1,8 +1,12 @@
 package com.mycam.app.capture
 
 import android.content.Context
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.util.Log
 import android.util.Size
+import android.view.Surface
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -25,7 +29,7 @@ import kotlin.coroutines.resume
 class CameraController(private val context: Context) {
     companion object {
         private const val TAG = "CameraController"
-        private val DEFAULT_ANALYSIS_SIZE = Size(1280, 720)
+        private val DEFAULT_ANALYSIS_SIZE = Size(1920, 1080)
     }
 
     private var provider: ProcessCameraProvider? = null
@@ -34,6 +38,15 @@ class CameraController(private val context: Context) {
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var bound = false
     private var currentFps = 30
+
+    // Last requested analysis geometry (kept stable across rebinds so a
+    // rotation doesn't swap the logical WxH with the rotated buffer size).
+    private var requestedWidth = DEFAULT_ANALYSIS_SIZE.width
+    private var requestedHeight = DEFAULT_ANALYSIS_SIZE.height
+    private var requestedFps = 30
+
+    // Display rotation the upright buffers are produced for (Surface.ROTATION_*).
+    private var targetRotation = Surface.ROTATION_0
 
     // Single analyzer thread reused across analysis rebinds; frames are
     // consumed sequentially on it (ImageAnalysis guarantees no overlap).
@@ -78,10 +91,23 @@ class CameraController(private val context: Context) {
         fps: Int,
     ) {
         val p = provider ?: return
+        requestedWidth = width
+        requestedHeight = height
+        requestedFps = fps
         val analysis = newAnalysis(consumer, width, height)
-        val preview = Preview.Builder().build().also {
-            it.surfaceProvider = previewView.surfaceProvider
-        }
+        val preview = Preview.Builder()
+            .setTargetRotation(targetRotation)
+            .apply {
+                Camera2Interop.Extender(this)
+                    .setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AF_MODE,
+                        CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                    )
+            }
+            .build()
+            .also {
+                it.surfaceProvider = previewView.surfaceProvider
+            }
         currentFps = fps
         this.analysis = analysis
         p.unbindAll()
@@ -109,10 +135,7 @@ class CameraController(private val context: Context) {
             }
             return false
         }
-        val cur = analysis
-        val size = cur?.resolutionInfo?.resolution ?: DEFAULT_ANALYSIS_SIZE
-        val fps = currentFps
-        bindInternal(previewView, lifecycleOwner, consumer, size.width, size.height, fps)
+        bindInternal(previewView, lifecycleOwner, consumer, requestedWidth, requestedHeight, requestedFps)
         return true
     }
 
@@ -133,10 +156,7 @@ class CameraController(private val context: Context) {
         val p = provider ?: return false
         if (!p.hasCamera(CameraSelector.Builder().requireLensFacing(target).build())) return false
         lensFacing = target
-        val cur = analysis
-        val size = cur?.resolutionInfo?.resolution ?: DEFAULT_ANALYSIS_SIZE
-        val fps = currentFps
-        bindInternal(previewView, lifecycleOwner, consumer, size.width, size.height, fps)
+        bindInternal(previewView, lifecycleOwner, consumer, requestedWidth, requestedHeight, requestedFps)
         return true
     }
 
@@ -152,6 +172,22 @@ class CameraController(private val context: Context) {
         if (!bound) return
         val size = Size(width.coerceAtLeast(160), height.coerceAtLeast(120))
         bindInternal(previewView, lifecycleOwner, consumer, size.width, size.height, fps.coerceAtLeast(5))
+    }
+
+    /**
+     * Updates the display rotation (orientation change). Rebinds Preview and
+     * ImageAnalysis so the upright buffers (and thus the encoded frames) match
+     * the new device orientation. Safe to call before binding.
+     */
+    fun setRotation(
+        previewView: PreviewView,
+        lifecycleOwner: LifecycleOwner,
+        consumer: AnalysisFrameConsumer,
+        rotation: Int,
+    ) {
+        targetRotation = rotation
+        if (!bound) return
+        bindInternal(previewView, lifecycleOwner, consumer, requestedWidth, requestedHeight, requestedFps)
     }
 
     fun setTorch(on: Boolean) {
@@ -178,6 +214,18 @@ class CameraController(private val context: Context) {
     ): ImageAnalysis = ImageAnalysis.Builder()
         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
         .setTargetResolution(Size(width, height))
+        .setTargetRotation(targetRotation)
+        // Physically rotate the buffers so rotationDegrees is 0 and the
+        // H.264 stream is upright on the PC (Pion/ffmpeg ignore RTP-level
+        // rotation metadata, so it must be in the pixels, not metadata).
+        .setOutputImageRotationEnabled(true)
+        .apply {
+            Camera2Interop.Extender(this)
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                )
+        }
         .build()
         .also { it.setAnalyzer(analyzerExecutor, consumer::onFrame) }
 

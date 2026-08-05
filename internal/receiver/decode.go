@@ -75,7 +75,7 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 	if vw != nil {
 		w, h, fps = vw.Width(), vw.Height(), vw.FPS()
 	}
-	scaled := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d", w, h, w, h, fps)
+	scaled := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d", w, h, w, h, fps)
 
 	dec := exec.Command("ffmpeg",
 		"-hide_banner", "-loglevel", "error",
@@ -96,7 +96,7 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 		"-framerate", fmt.Sprintf("%d", fps),
 		"-i", "pipe:0",
 		"-c:v", "mjpeg",
-		"-q:v", "4",
+		"-q:v", "3",
 		"-f", "mjpeg",
 		"pipe:1",
 	)

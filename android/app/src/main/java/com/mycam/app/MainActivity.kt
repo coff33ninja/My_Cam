@@ -3,12 +3,16 @@ package com.mycam.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.view.Surface
+import android.view.View
 import androidx.appcompat.app.AppCompatActivity
 import com.mycam.app.core.StreamController
 import com.mycam.app.databinding.ActivityMainBinding
 import com.mycam.app.service.StreamService
+import com.mycam.app.settings.SettingsActivity
 
 class MainActivity : AppCompatActivity(), StreamController.StreamUi {
 
@@ -22,17 +26,36 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
 
         StreamService.start(this)
 
-        binding.btnPair.setOnClickListener { controller.restartPairing() }
+        binding.btnScan.setOnClickListener { controller.restartPairing() }
         binding.btnSwitch.setOnClickListener { controller.toggleCamera() }
         binding.btnTorch.setOnClickListener { controller.toggleTorch() }
         binding.btnStop.setOnClickListener { StreamService.stop(this) }
+        binding.btnSettings.setOnClickListener {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }
 
         handleDeepLink(intent)
         requestPermissionsIfNeeded()
 
         controller.attach(binding.preview)
         controller.addUi(this)
+        // Seed the initial display rotation so frames are upright even if the
+        // device starts in landscape (before any configuration change).
+        controller.onDisplayRotation(currentDisplayRotation())
     }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        controller.onDisplayRotation(currentDisplayRotation())
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayRotation(): Int =
+        if (Build.VERSION.SDK_INT >= 30) {
+            resources.display.rotation
+        } else {
+            windowManager.defaultDisplay.rotation
+        }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -47,6 +70,8 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
             StreamController.State.STREAMING -> getString(R.string.status_streaming)
             StreamController.State.ERROR -> getString(R.string.status_error, message)
         }
+        binding.scanOverlay.visibility =
+            if (state == StreamController.State.PAIRING) View.VISIBLE else View.GONE
     }
 
     override fun onDestroy() {

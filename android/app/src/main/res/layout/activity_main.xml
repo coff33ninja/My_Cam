@@ -9,6 +9,12 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <com.mycam.app.ui.QrScanOverlayView
+        android:id="@+id/scan_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -34,6 +40,16 @@
             android:layout_height="wrap_content"
             android:text="@string/btn_stop"
             android:textColor="#FFCDD2" />
+
+        <ImageButton
+            android:id="@+id/btn_settings"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginStart="4dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/btn_settings"
+            android:padding="8dp"
+            android:src="@drawable/ic_settings" />
     </LinearLayout>
 
     <LinearLayout
@@ -46,11 +62,15 @@
         android:padding="12dp">
 
         <Button
-            android:id="@+id/btn_pair"
+            android:id="@+id/btn_scan"
             style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/btn_pair" />
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:drawableTint="#FFFFFF"
+            android:drawableTop="@drawable/ic_qr_scan"
+            android:text="@string/btn_scan"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/btn_switch"

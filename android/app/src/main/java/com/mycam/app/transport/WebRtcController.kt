@@ -19,6 +19,7 @@ import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RTCStatsCollectorCallback
 import org.webrtc.RTCStatsReport
+import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
@@ -74,6 +75,7 @@ class WebRtcController private constructor(context: Context) {
     private var listener: WebRtcListener? = null
     private var relay: SignalingRelay? = null
     private var controlChannel: DataChannel? = null
+    private var videoSender: RtpSender? = null
 
     val videoSource: VideoSource by lazy { factory.createVideoSource(false) }
     val videoTrack: VideoTrack by lazy { factory.createVideoTrack("mycam-video", videoSource) }
@@ -115,6 +117,7 @@ class WebRtcController private constructor(context: Context) {
         // negotiates H.264 rather than VP8.
         val init = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
         val transceiver = pc.addTransceiver(videoTrack, init)
+        videoSender = transceiver.sender
         val caps = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
         val h264 = caps.codecs.filter { it.name.equals("H264", ignoreCase = true) }
         if (h264.isNotEmpty()) {
@@ -188,6 +191,23 @@ class WebRtcController private constructor(context: Context) {
         audioTrack.setEnabled(enabled)
     }
 
+    /**
+     * Caps the H.264 encoder bitrate via the sender's RTP parameters. Call once
+     * the connection is up (negotiation has assigned an ssrc). WebRTC's rate
+     * control will drop below the cap on transport congestion but never above
+     * it, keeping the camera feed as crisp as the link allows.
+     */
+    fun setVideoMaxBitrate(maxBps: Int) {
+        val sender = videoSender ?: return
+        try {
+            val params = sender.parameters
+            params.encodings.forEach { it.maxBitrateBps = maxBps }
+            sender.setParameters(params)
+        } catch (t: Throwable) {
+            Log.w(TAG, "setParameters failed: ${t.message}")
+        }
+    }
+
     fun sendControl(text: String) {
         controlChannel?.send(
             DataChannel.Buffer(ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8)), false),
@@ -228,6 +248,7 @@ class WebRtcController private constructor(context: Context) {
         val pc = peerConnection
         peerConnection = null
         controlChannel = null
+        videoSender = null
         if (pc != null) {
             pc.close()
             pc.dispose()
