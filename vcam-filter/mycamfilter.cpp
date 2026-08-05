@@ -18,14 +18,9 @@
 #include <string.h>
 #include <wchar.h>
 
-// Unix epoch time in milliseconds, the unit the producer writes into
-// header.last_write_ms (internal/virtualcam/vcam.go).
-static ULONGLONG epochMs();
-
-// The ring contract is a C11 header; adapt it for C++.
-#define _Static_assert static_assert
-#include "../internal/virtualcam/vcam_ring.h"
-#undef _Static_assert
+// Shared C++ consumer of the MyCamVcam ring contract (RingReader +
+// mycamEpochMs), used by both native backends.
+#include "../internal/virtualcam/vcam_ring_reader.h"
 
 // PROPSETID_PIN is the classic DirectShow pin property set and is NOT shipped
 // in the modern Windows SDK headers; its canonical value is well known.
@@ -39,98 +34,12 @@ static const CLSID CLSID_MyCamCamera =
 static const wchar_t *kFilterName = L"MyCam Camera";
 
 // Default geometry when the ring is not yet running (matches the receiver's
-// internal/receiver/session.go default of 1280x720@30).
+// internal/receiver/session.go default of 1280x720@30). The ring may be absent
+// when consumer apps enumerate the camera, so a fixed default is exposed until
+// the producer's ring is visible.
 static const int kDefaultWidth = 1280;
 static const int kDefaultHeight = 720;
 static const int kDefaultFps = 30;
-
-// Ring name, matching internal/virtualcam DefaultName. "Local\" makes the
-// session-local namespace explicit.
-static const wchar_t *kRingName = L"Local\\MyCamVcam";
-
-// ---------------------------------------------------------------------------
-// RingReader -- C++ consumer side of the vcam_ring.h contract.
-//
-// Mirrors the Go Reader in internal/virtualcam/ring.go. Reads use atomic loads
-// so the producer's commit ordering guarantees hold on every Windows target.
-// ---------------------------------------------------------------------------
-
-class RingReader {
-public:
-    RingReader() {}
-    ~RingReader() { close(); }
-
-    bool open(const wchar_t *name = kRingName) {
-        close();
-        m_hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
-        if (m_hMap == NULL) return false;
-        m_view = static_cast<uint8_t *>(MapViewOfFile(m_hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));
-        if (m_view == NULL) {
-            CloseHandle(m_hMap);
-            m_hMap = NULL;
-            return false;
-        }
-        const MyCamVcmHeader *h = header();
-        if (h->magic != MYCAM_VCM_MAGIC || h->version != MYCAM_VCM_VERSION ||
-            h->slot_count != MYCAM_VCM_SLOTS || h->frame_bytes == 0) {
-            close();
-            return false;
-        }
-        return true;
-    }
-
-    void close() {
-        if (m_view != NULL) { UnmapViewOfFile(m_view); m_view = NULL; }
-        if (m_hMap != NULL) { CloseHandle(m_hMap); m_hMap = NULL; }
-    }
-
-    bool valid() const { return m_view != NULL; }
-
-    uint32_t width() const     { return valid() ? header()->width : 0; }
-    uint32_t height() const    { return valid() ? header()->height : 0; }
-    uint32_t fps() const       { return (valid() && header()->fps) ? header()->fps : kDefaultFps; }
-    uint32_t frameBytes() const{ return valid() ? header()->frame_bytes : 0; }
-
-    uint64_t producerSeq() const {
-        return valid() ? aLoad64(&header()->producer_seq) : 0;
-    }
-
-    uint64_t lastWriteMs() const {
-        if (!valid()) return 0;
-        return aLoad64(&header()->last_write_ms);
-    }
-
-    // Returns a pointer to the newest fully committed frame, or NULL if no
-    // frame has been committed yet or the slot is mid-commit.
-    const uint8_t *latest() {
-        if (!valid()) return NULL;
-        const MyCamVcmHeader *h = header();
-        uint64_t s = aLoad64(&h->producer_seq);
-        if (s == 0) return NULL;
-        uint32_t i = static_cast<uint32_t>(s % h->slot_count);
-        const MyCamVcmSlot *sl = MYCAM_VCM_SLOT(m_view, i);
-        if (aLoad32(&sl->ready) != 1) return NULL;
-        if (aLoad64(&sl->seq) != s) return NULL;
-        return MYCAM_VCM_FRAME(m_view, i);
-    }
-
-private:
-    // aLoad64/aLoad32: full-barrier atomic loads (InterlockedCompareExchange
-    // with 0,0). The mapping MUST be opened read-write: the LOCK CMPXCHG
-    // instruction faults on a read-only page even though we only read.
-    static inline uint64_t aLoad64(const volatile uint64_t *p) {
-        return static_cast<uint64_t>(InterlockedCompareExchange64(
-            reinterpret_cast<volatile LONG64 *>(const_cast<uint64_t *>(p)), 0, 0));
-    }
-    static inline uint32_t aLoad32(const volatile uint32_t *p) {
-        return static_cast<uint32_t>(InterlockedCompareExchange(
-            reinterpret_cast<volatile LONG *>(const_cast<uint32_t *>(p)), 0, 0));
-    }
-    const MyCamVcmHeader *header() const { return reinterpret_cast<const MyCamVcmHeader *>(m_view); }
-
-    HANDLE m_hMap = NULL;
-    uint8_t *m_view = NULL;
-};
 
 // ---------------------------------------------------------------------------
 // Filter + stream pin
@@ -330,7 +239,7 @@ HRESULT CMyCamStream::FillBuffer(IMediaSample *pSample) {
     bool producerFresh = false;
     if (m_ring.valid()) {
         uint64_t lw = m_ring.lastWriteMs();
-        uint64_t now = epochMs();
+        uint64_t now = mycamEpochMs();
         producerFresh = lw != 0 && (now - lw) < 2000;
     }
 
@@ -508,17 +417,6 @@ STDMETHODIMP CMyCamStream::QuerySupported(REFGUID guidPropSet, DWORD dwPropID,
 CFactoryTemplate g_Templates[] = {
     {L"MyCam Camera", &CLSID_MyCamCamera, CMyCamFilter::CreateInstance, NULL, NULL}};
 int g_cTemplates = 1;
-
-// epochMs returns the current Unix epoch time in milliseconds, the unit the
-// producer writes into header.last_write_ms (internal/virtualcam/vcam.go).
-static ULONGLONG epochMs() {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER ul;
-    ul.LowPart = ft.dwLowDateTime;
-    ul.HighPart = ft.dwHighDateTime;
-    return (ul.QuadPart - 116444736000000000ULL) / 10000ULL;
-}
 
 // WriteReg(TRUE) registers the filter CLSID and the video-capture device
 // instance; WriteReg(FALSE) removes them. Registration is per-user: we write
