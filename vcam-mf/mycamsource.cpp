@@ -214,6 +214,7 @@ private:
     IMFAttributes *m_spAttributes;          // stream attribute store (GetStreamAttributes)
     IMFStreamDescriptor *m_spStreamDesc;
     IMFVideoSampleAllocator *m_spSampleAllocator;
+    BOOL m_bAllocatorInitialized;
     IMFMediaType *m_spMediaType;
 
     RingReader m_ring;
@@ -377,6 +378,7 @@ MyCamMediaStream::MyCamMediaStream(MyCamMediaSource *pParent, DWORD dwStreamId)
       m_spAttributes(nullptr),
       m_spStreamDesc(nullptr),
       m_spSampleAllocator(nullptr),
+      m_bAllocatorInitialized(FALSE),
       m_spMediaType(nullptr),
       m_width(kDefaultWidth),
       m_height(kDefaultHeight),
@@ -682,15 +684,15 @@ HRESULT MyCamMediaStream::Start(IMFMediaType *pMediaType) {
     }
 
     GUID subtype = GUID_NULL;
-    UINT32 w = 0, h = 0, fps = 0;
+    UINT32 w = 0, h = 0, fps = 0, fpsDen = 0;
     if (pMediaType != nullptr) {
         pMediaType->GetGUID(MF_MT_SUBTYPE, &subtype);
         MFGetAttributeSize(pMediaType, MF_MT_FRAME_SIZE, &w, &h);
-        MFGetAttributeRatio(pMediaType, MF_MT_FRAME_RATE, &fps, nullptr);
+        MFGetAttributeRatio(pMediaType, MF_MT_FRAME_RATE, &fps, &fpsDen);
     }
     wchar_t sub[40];
     StringFromGUID2(subtype, sub, 40);
-    MFTrace(L"Stream::Start: subtype=%s size=%ux%u fps=%u", sub, w, h, fps);
+    MFTrace(L"Stream::Start: subtype=%s size=%ux%u fps=%u/%u", sub, w, h, fps, fpsDen);
 
     if (m_spMediaType == nullptr && pMediaType != nullptr) {
         m_spMediaType = pMediaType;
@@ -698,6 +700,18 @@ HRESULT MyCamMediaStream::Start(IMFMediaType *pMediaType) {
     }
     m_bSelected = TRUE;
     m_streamState = MF_STREAM_STATE_RUNNING;
+
+    // FrameServer provides the allocator; initialize it with our media type so
+    // AllocateSample succeeds (mirrors the MS SimpleMediaStream sample).
+    if (m_spSampleAllocator != nullptr && !m_bAllocatorInitialized && m_spMediaType != nullptr) {
+        HRESULT hrInit = m_spSampleAllocator->InitializeSampleAllocator(kAllocatorFrames, m_spMediaType);
+        MFTrace(L"Stream::Start: InitializeSampleAllocator hr=0x%08lX", static_cast<unsigned long>(hrInit));
+        if (SUCCEEDED(hrInit)) {
+            m_bAllocatorInitialized = TRUE;
+        } else {
+            CHECKHR(hrInit);
+        }
+    }
 
     // The FrameServer provides the allocator; nothing to create here.
     CHECKHR(m_spEventQueue->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, nullptr));
@@ -709,6 +723,7 @@ HRESULT MyCamMediaStream::Stop(BOOL bSendEvent) {
     CHECKHR(_CheckShutdown());
     m_bSelected = FALSE;
     m_streamState = MF_STREAM_STATE_STOPPED;
+    m_bAllocatorInitialized = FALSE;
     if (bSendEvent) {
         CHECKHR(m_spEventQueue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr));
     }
@@ -759,6 +774,7 @@ HRESULT MyCamMediaStream::SetSampleAllocator(IMFVideoSampleAllocator *pAllocator
         m_spSampleAllocator->Release();
     }
     m_spSampleAllocator = pAllocator;
+    m_bAllocatorInitialized = FALSE;
     if (pAllocator != nullptr) pAllocator->AddRef();
     return S_OK;
 }
