@@ -1,0 +1,282 @@
+package signaling
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/mycam/mycam/internal/receiver"
+)
+
+const pairingTTL = 60 * time.Second
+
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
+type Pairing struct {
+	Token     string
+	ExpiresAt time.Time
+}
+
+// Server wires the receiver manager to an HTTP/WebSocket surface: pairing,
+// signaling relay, source status, and live MJPEG preview.
+type Server struct {
+	manager *receiver.Manager
+	lanIP   string
+	port    int
+
+	mu      sync.Mutex
+	pairing *Pairing
+}
+
+func New(manager *receiver.Manager, lanIP string, port int) *Server {
+	return &Server{manager: manager, lanIP: lanIP, port: port}
+}
+
+// Handler builds the HTTP route table.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handleIndex)
+	mux.HandleFunc("/api/pair/start", s.handlePairStart)
+	mux.HandleFunc("/api/pair/status", s.handlePairStatus)
+	mux.HandleFunc("/qr.png", s.handleQR)
+	mux.HandleFunc("/ws", s.handleWS)
+	mux.HandleFunc("/api/sources", s.handleSources)
+	mux.HandleFunc("/preview/", s.handlePreview)
+	return mux
+}
+
+func (s *Server) qrData(token string) string {
+	return fmt.Sprintf("mycam://pair?v=1&host=%s&port=%d&token=%s", s.lanIP, s.port, token)
+}
+
+func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
+	token, err := randomToken()
+	if err != nil {
+		http.Error(w, "token generation failed", http.StatusInternalServerError)
+		return
+	}
+	p := &Pairing{Token: token, ExpiresAt: time.Now().Add(pairingTTL)}
+	s.mu.Lock()
+	s.pairing = p
+	s.mu.Unlock()
+
+	json.NewEncoder(w).Encode(map[string]any{
+		"token":      token,
+		"expires_in": int(pairingTTL.Seconds()),
+		"expires_at": p.ExpiresAt.Unix(),
+		"qr_data":    s.qrData(token),
+	})
+}
+
+func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	p := s.pairing
+	if p != nil && time.Now().After(p.ExpiresAt) {
+		s.pairing = nil
+		p = nil
+	}
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	if p == nil {
+		io.WriteString(w, "null")
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{
+		"token":      p.Token,
+		"expires_at": p.ExpiresAt.Unix(),
+		"qr_data":    s.qrData(p.Token),
+	})
+}
+
+func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	p := s.pairing
+	if p != nil && time.Now().After(p.ExpiresAt) {
+		s.pairing = nil
+		p = nil
+	}
+	s.mu.Unlock()
+	if p == nil {
+		http.NotFound(w, r)
+		return
+	}
+	png, err := qrPNG(s.qrData(p.Token))
+	if err != nil {
+		http.Error(w, "QR generation failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Write(png)
+}
+
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+
+	s.mu.Lock()
+	p := s.pairing
+	if p == nil || p.Token != token || time.Now().After(p.ExpiresAt) {
+		s.mu.Unlock()
+		http.Error(w, "invalid or expired pairing token", http.StatusUnauthorized)
+		return
+	}
+	s.pairing = nil // single-use
+	s.mu.Unlock()
+
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	sess, err := s.manager.NewSession()
+	if err != nil {
+		conn.Close()
+		return
+	}
+	sess.SetSendFunc(func(data []byte) error {
+		return conn.WriteMessage(websocket.TextMessage, data)
+	})
+	defer func() {
+		sess.Close()
+		conn.Close()
+	}()
+
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var msg receiver.SigMsg
+		if err := json.Unmarshal(data, &msg); err != nil {
+			continue
+		}
+		switch msg.Type {
+		case "offer":
+			answer, err := sess.HandleOffer(msg.SDP)
+			if err != nil {
+				log.Printf("ws: offer failed: %v", err)
+				return
+			}
+			if err := conn.WriteJSON(receiver.SigMsg{Type: "answer", SDP: answer}); err != nil {
+				return
+			}
+		case "ice":
+			if len(msg.Candidate) == 0 {
+				continue
+			}
+			if err := sess.AddICECandidate(msg.Candidate); err != nil {
+				log.Printf("ws: ice failed: %v", err)
+			}
+		}
+	}
+}
+
+func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
+	type sourceInfo struct {
+		ID      string `json:"id"`
+		State   string `json:"state"`
+		Codec   string `json:"codec"`
+		Bytes   int64  `json:"bytes"`
+		Packets int64  `json:"packets"`
+		Nalus   int64  `json:"nalus"`
+		Frames  int64  `json:"frames"`
+	}
+	list := make([]sourceInfo, 0)
+	for _, sess := range s.manager.List() {
+		list = append(list, sourceInfo{
+			ID:      sess.ID,
+			State:   sess.Stats.State,
+			Codec:   sess.Stats.Codec,
+			Bytes:   sess.Stats.RxBytes.Load(),
+			Packets: sess.Stats.RxPackets.Load(),
+			Nalus:   sess.Stats.Nalus.Load(),
+			Frames:  sess.Frames().Frames(),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(list)
+}
+
+func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/preview/")
+	id = strings.TrimSuffix(id, "/stream.mjpeg")
+	sess := s.manager.Get(id)
+	if sess == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	frames := sess.Frames()
+	subID, ch := frames.Subscribe()
+	defer frames.Unsubscribe(subID)
+
+	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		return
+	}
+
+	if latest := frames.Latest(); latest != nil {
+		writeJpeg(w, latest)
+		fl.Flush()
+	}
+	for frame := range ch {
+		writeJpeg(w, frame)
+		fl.Flush()
+	}
+}
+
+func writeJpeg(w io.Writer, frame []byte) {
+	fmt.Fprintf(w, "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame))
+	_, _ = w.Write(frame)
+	io.WriteString(w, "\r\n")
+}
+
+func randomToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// AdvertisedIP returns the first non-loopback IPv4 address, used for the
+// pairing QR so a phone on the LAN can reach this PC.
+func AdvertisedIP() (string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", err
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipnet.IP.To4()
+			if ip4 == nil {
+				continue
+			}
+			return ip4.String(), nil
+		}
+	}
+	return "", fmt.Errorf("no suitable LAN IP found")
+}

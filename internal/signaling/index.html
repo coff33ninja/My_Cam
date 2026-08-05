@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>My_Cam — PC Companion</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    font-family: system-ui, sans-serif;
+    background: #111418; color: #e6e6e6;
+    margin: 0; padding: 24px;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: #8a94a0; font-size: 13px; }
+  button {
+    background: #2b6cb0; color: #fff; border: 0;
+    padding: 10px 16px; border-radius: 6px; font-size: 14px; cursor: pointer;
+  }
+  button:active { background: #1f5288; }
+  .card {
+    background: #1a1f26; border: 1px solid #2a323c;
+    border-radius: 8px; padding: 16px; margin-top: 16px;
+  }
+  #qrbox { display: none; align-items: center; gap: 20px; }
+  #qrbox.active { display: flex; }
+  img.qr { width: 180px; height: 180px; background: #fff; padding: 8px; border-radius: 6px; }
+  code { word-break: break-all; font-size: 12px; color: #9ecbff; }
+  .source {
+    border: 1px solid #2a323c; border-radius: 8px; margin-top: 12px; padding: 12px;
+  }
+  .source img { width: 100%; max-width: 640px; border-radius: 6px; background: #000; }
+  .stats { font-size: 12px; color: #8a94a0; margin-bottom: 8px; font-family: monospace; }
+  .live { color: #4ade80; }
+</style>
+</head>
+<body>
+<h1>My_Cam — PC Companion</h1>
+<div class="muted">Point the phone app at this PC, or use the sender for testing.</div>
+
+<div class="card">
+  <button id="pairBtn" onclick="startPairing()">Start pairing</button>
+  <div id="qrbox">
+    <img id="qr" class="qr" alt="pairing QR">
+    <div>
+      <div class="muted">Scan with the phone app</div>
+      <code id="pairdata"></code>
+      <div class="muted" id="countdown" style="margin-top:6px"></div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="muted">Active sources</div>
+  <div id="sources"></div>
+</div>
+
+<script>
+let pairTimer = null;
+
+async function startPairing() {
+  const res = await fetch('/api/pair/start', { method: 'POST' });
+  const p = await res.json();
+  document.getElementById('qr').src = '/qr.png?ts=' + Date.now();
+  document.getElementById('pairdata').textContent = p.qr_data;
+  document.getElementById('qrbox').classList.add('active');
+  updateCountdown(p.expires_in);
+}
+
+function updateCountdown(seconds) {
+  clearInterval(pairTimer);
+  pairTimer = setInterval(async () => {
+    seconds -= 1;
+    document.getElementById('countdown').textContent =
+      seconds > 0 ? 'Expires in ' + seconds + 's' : 'Expired — restart pairing';
+    if (seconds <= 0) clearInterval(pairTimer);
+  }, 1000);
+}
+
+function fmtBytes(n) {
+  if (n > 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  if (n > 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+async function refreshSources() {
+  const res = await fetch('/api/sources');
+  const list = await res.json();
+  const box = document.getElementById('sources');
+  box.innerHTML = '';
+  if (list.length === 0) {
+    box.innerHTML = '<div class="muted">No phones connected yet.</div>';
+    return;
+  }
+  for (const s of list) {
+    const div = document.createElement('div');
+    div.className = 'source';
+    const live = s.state === 'connected';
+    div.innerHTML =
+      '<div class="stats">' +
+      '<span class="' + (live ? 'live' : '') + '">' + s.state + '</span>' +
+      ' | codec ' + s.codec +
+      ' | ' + s.packets + ' pkts' +
+      ' | ' + fmtBytes(s.bytes) +
+      ' | ' + s.frames + ' frames' +
+      '</div>';
+    const img = document.createElement('img');
+    img.src = '/preview/' + s.id + '/stream.mjpeg';
+    img.alt = 'live preview';
+    div.appendChild(img);
+    box.appendChild(div);
+  }
+}
+
+refreshSources();
+setInterval(refreshSources, 2000);
+</script>
+</body>
+</html>

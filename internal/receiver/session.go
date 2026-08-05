@@ -1,0 +1,214 @@
+package receiver
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"log"
+	"sync"
+	"sync/atomic"
+
+	"github.com/pion/rtp/codecs"
+	"github.com/pion/webrtc/v4"
+)
+
+// SigMsg is a signaling message exchanged over the WebSocket relay.
+type SigMsg struct {
+	Type      string          `json:"type"` // offer | answer | ice
+	SDP       string          `json:"sdp,omitempty"`
+	Candidate json.RawMessage `json:"candidate,omitempty"`
+}
+
+// Stats exposes a session's live counters.
+type Stats struct {
+	State     string
+	Codec     string
+	RxBytes   atomic.Int64
+	RxPackets atomic.Int64
+	Nalus     atomic.Int64
+}
+
+// Session wraps one WebRTC peer connection: it receives the phone's video
+// track, decodes it, and publishes frames to a FrameStore.
+type Session struct {
+	ID      string
+	manager *Manager
+
+	pc     *webrtc.PeerConnection
+	frames *FrameStore
+	dep    *codecs.H264Packet
+
+	mu            sync.Mutex
+	send          func([]byte) error
+	iceBuf        []json.RawMessage
+	answerFlushed bool
+	closed        bool
+
+	decoder *H264Decoder
+
+	Stats Stats
+}
+
+func newSession(id string, m *Manager) (*Session, error) {
+	pc, err := m.api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		return nil, err
+	}
+	s := &Session{
+		ID:     id,
+		manager: m,
+		pc:     pc,
+		frames: NewFrameStore(),
+		dep:    &codecs.H264Packet{},
+	}
+
+	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		s.Stats.State = st.String()
+		if st == webrtc.PeerConnectionStateFailed || st == webrtc.PeerConnectionStateClosed {
+			s.Close()
+		}
+	})
+
+	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		s.Stats.Codec = track.Codec().MimeType
+		if track.Codec().MimeType != webrtc.MimeTypeH264 {
+			log.Printf("session %s: unsupported codec %s", s.ID, track.Codec().MimeType)
+			return
+		}
+		dec, err := newH264Decoder(s.frames)
+		if err != nil {
+			log.Printf("session %s: decoder start: %v", s.ID, err)
+			return
+		}
+		s.mu.Lock()
+		s.decoder = dec
+		s.mu.Unlock()
+		defer dec.Close()
+
+		for {
+			pkt, _, err := track.ReadRTP()
+			if err != nil {
+				return
+			}
+			s.Stats.RxPackets.Add(1)
+			s.Stats.RxBytes.Add(int64(len(pkt.Payload)))
+			nalu, err := s.dep.Unmarshal(pkt.Payload)
+			if err != nil || nalu == nil {
+				continue
+			}
+			s.Stats.Nalus.Add(1)
+			if err := dec.WriteNAL(nalu); err != nil {
+				return
+			}
+		}
+	})
+
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil {
+			return
+		}
+		raw, err := json.Marshal(c.ToJSON())
+		if err != nil {
+			return
+		}
+		s.sendCandidate(raw)
+	})
+
+	return s, nil
+}
+
+// SetSendFunc installs the signaling relay writer (the WebSocket).
+func (s *Session) SetSendFunc(f func([]byte) error) {
+	s.mu.Lock()
+	s.send = f
+	s.mu.Unlock()
+}
+
+// Frames returns the decoded-frame store for this session.
+func (s *Session) Frames() *FrameStore {
+	return s.frames
+}
+
+// HandleOffer accepts the remote SDP offer and returns the local answer.
+func (s *Session) HandleOffer(sdp string) (string, error) {
+	if err := s.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}); err != nil {
+		return "", err
+	}
+	answer, err := s.pc.CreateAnswer(nil)
+	if err != nil {
+		return "", err
+	}
+	if err := s.pc.SetLocalDescription(answer); err != nil {
+		return "", err
+	}
+
+	// Flush ICE candidates gathered while the answer was pending. The relay
+	// writes the answer message before these, so ordering is preserved.
+	s.mu.Lock()
+	s.answerFlushed = true
+	pending := s.iceBuf
+	s.iceBuf = nil
+	s.mu.Unlock()
+	for _, c := range pending {
+		s.sendIce(c)
+	}
+	return answer.SDP, nil
+}
+
+// AddICECandidate forwards a remote ICE candidate into the peer connection.
+func (s *Session) AddICECandidate(raw json.RawMessage) error {
+	var init webrtc.ICECandidateInit
+	if err := json.Unmarshal(raw, &init); err != nil {
+		return err
+	}
+	return s.pc.AddICECandidate(init)
+}
+
+func (s *Session) sendCandidate(raw json.RawMessage) {
+	s.mu.Lock()
+	if !s.answerFlushed {
+		s.iceBuf = append(s.iceBuf, raw)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.sendIce(raw)
+}
+
+// Close tears down the peer connection, the decoder, and the manager entry.
+func (s *Session) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	dec := s.decoder
+	s.mu.Unlock()
+
+	if dec != nil {
+		dec.Close()
+	}
+	_ = s.pc.Close()
+	s.manager.Remove(s.ID)
+}
+
+func (s *Session) sendIce(raw json.RawMessage) {
+	msg := SigMsg{Type: "ice", Candidate: raw}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	send := s.send
+	s.mu.Unlock()
+	if send != nil {
+		_ = send(data)
+	}
+}
+
+func randomID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
