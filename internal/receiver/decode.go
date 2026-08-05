@@ -62,6 +62,7 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 
 	dec := exec.Command("ffmpeg",
 		"-hide_banner", "-loglevel", "error",
+		"-probesize", "32", "-analyzeduration", "0",
 		"-f", "h264",
 		"-i", "pipe:0",
 		"-map", "0:v:0",

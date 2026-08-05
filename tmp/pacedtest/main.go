@@ -84,6 +84,28 @@ func main() {
 			"-f", "h264",
 			"-i", "pipe:0",
 		}
+	case "nobuffer":
+		decArgs = []string{
+			"-hide_banner", "-loglevel", "error",
+			"-fflags", "nobuffer",
+			"-probesize", "32", "-analyzeduration", "0",
+			"-f", "h264",
+			"-i", "pipe:0",
+		}
+	case "burst":
+		decArgs = []string{
+			"-hide_banner", "-loglevel", "error",
+			"-probesize", "32", "-analyzeduration", "0",
+			"-f", "h264",
+			"-i", "pipe:0",
+		}
+	case "dbg":
+		decArgs = []string{
+			"-hide_banner", "-loglevel", "debug",
+			"-probesize", "32", "-analyzeduration", "0",
+			"-f", "h264",
+			"-i", "pipe:0",
+		}
 	case "ld":
 		decArgs = []string{
 			"-hide_banner", "-loglevel", "error",
@@ -111,6 +133,11 @@ func main() {
 		panic(err)
 	}
 	dec.Stderr = os.Stderr
+	if len(os.Args) > 2 {
+		f, _ := os.Create(os.Args[2])
+		dec.Stderr = f
+		defer f.Close()
+	}
 	if err := dec.Start(); err != nil {
 		panic(err)
 	}
@@ -148,6 +175,8 @@ func main() {
 	firstNAL := time.Time{}
 	firstWrite := time.Time{}
 	nalCount := 0
+	burstUntil := time.Time{}
+	burst := mode == "burst"
 	flush := func() {
 		if len(buf) > 0 {
 			if _, err := decIn.Write(buf); err != nil {
@@ -171,9 +200,14 @@ func main() {
 			fmt.Printf("mode=%s nal#%d type=%d at %v\n", mode, nalCount, nal.Data[0]&0x1f, time.Since(start))
 		}
 		typ := nal.Data[0] & 0x1f
+		if burst {
+			if burstUntil.IsZero() && typ == 5 {
+				burstUntil = time.Now().Add(1200 * time.Millisecond)
+			}
+		}
 		if typ >= 1 && typ <= 5 && len(buf) > 0 {
 			flush()
-			if mode != "fast" {
+			if mode != "fast" && !(burst && time.Now().Before(burstUntil)) {
 				time.Sleep(time.Second / 30)
 			}
 		}
