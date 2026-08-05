@@ -78,7 +78,7 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 	scaled := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d", w, h, w, h, fps)
 
 	dec := exec.Command("ffmpeg",
-		"-hide_banner", "-loglevel", "debug",
+		"-hide_banner", "-loglevel", "error",
 		"-probesize", "32", "-analyzeduration", "0",
 		"-f", "h264",
 		"-i", "pipe:0",
@@ -100,8 +100,7 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 		"-f", "mjpeg",
 		"pipe:1",
 	)
-	decStderr, _ := os.Create("E:\\SCRIPTS\\Servers\\My_Cam\\data\\dec1.err.log")
-	dec.Stderr = decStderr
+	dec.Stderr = os.Stderr
 	enc.Stderr = os.Stderr
 
 	decIn, err := dec.StdinPipe()

@@ -107,6 +107,9 @@ func newSession(id string, m *Manager) (*Session, error) {
 		s.mu.Unlock()
 		defer dec.Close()
 
+		var nalTypeCount [32]int64
+		var firstSps, firstPps, firstIdr bool
+
 		for {
 			pkt, _, err := track.ReadRTP()
 			if err != nil {
@@ -133,11 +136,31 @@ func newSession(id string, m *Manager) (*Session, error) {
 			if s.Stats.Nalus.Add(1) == 1 {
 				log.Printf("session %s: first NAL received (type %d)", s.ID, nalu[0]&0x1f)
 			}
-			if s.Stats.Nalus.Load() <= 12 {
-				typ := byte(0)
-				if len(nalu) >= 5 {
-					typ = nalu[4] & 0x1f
+			typ := byte(0)
+			if len(nalu) >= 5 {
+				typ = nalu[4] & 0x1f
+			}
+			if typ < 32 {
+				nalTypeCount[typ]++
+			}
+			switch typ {
+			case 7:
+				if !firstSps {
+					firstSps = true
+					log.Printf("session %s: FIRST SPS (type 7) at nal#%d", s.ID, s.Stats.Nalus.Load())
 				}
+			case 8:
+				if !firstPps {
+					firstPps = true
+					log.Printf("session %s: FIRST PPS (type 8) at nal#%d", s.ID, s.Stats.Nalus.Load())
+				}
+			case 5:
+				if !firstIdr {
+					firstIdr = true
+					log.Printf("session %s: FIRST IDR (type 5) at nal#%d", s.ID, s.Stats.Nalus.Load())
+				}
+			}
+			if s.Stats.Nalus.Load() <= 12 {
 				log.Printf("session %s: nal#%d type=%d len=%d", s.ID, s.Stats.Nalus.Load(), typ, len(nalu))
 			}
 			if s.Stats.Nalus.Load() <= 6 {
@@ -150,7 +173,7 @@ func newSession(id string, m *Manager) (*Session, error) {
 				}
 			}
 			if s.Stats.Nalus.Load()%250 == 0 {
-				log.Printf("session %s: rx=%d rxbytes=%d nals=%d", s.ID, s.Stats.RxPackets.Load(), s.Stats.RxBytes.Load(), s.Stats.Nalus.Load())
+				log.Printf("session %s: rx=%d rxbytes=%d nals=%d [sps=%d pps=%d idr=%d p=%d other=%d]", s.ID, s.Stats.RxPackets.Load(), s.Stats.RxBytes.Load(), s.Stats.Nalus.Load(), nalTypeCount[7], nalTypeCount[8], nalTypeCount[5], nalTypeCount[1], s.Stats.Nalus.Load()-nalTypeCount[7]-nalTypeCount[8]-nalTypeCount[5]-nalTypeCount[1])
 			}
 			if err := dec.WriteNAL(nalu); err != nil {
 				return

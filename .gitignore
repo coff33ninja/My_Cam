@@ -5,3 +5,7 @@ server.pid
 server.out
 server.err
 data/
+mycam.db
+mycam.db-shm
+mycam.db-wal
+E

@@ -5,8 +5,10 @@ package main
 // first-frame delay seen live.
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -37,6 +39,14 @@ func main() {
 			runSecs = v
 		}
 	}
+	path := "E:\\SCRIPTS\\Servers\\My_Cam\\data\\paced.ts"
+	inFmt := "mpegts"
+	if len(os.Args) > 6 && os.Args[6] != "" {
+		path = os.Args[6]
+	}
+	if len(os.Args) > 7 && os.Args[7] != "" {
+		inFmt = os.Args[7]
+	}
 
 	producer := exec.Command("ffmpeg",
 		"-hide_banner", "-loglevel", "error",
@@ -50,13 +60,17 @@ func main() {
 		"-pix_fmt", "yuv420p",
 		"-f", "h264", "pipe:1",
 	)
-	prodOut, err := producer.StdoutPipe()
-	if err != nil {
-		panic(err)
-	}
-	producer.Stderr = os.Stderr
-	if err := producer.Start(); err != nil {
-		panic(err)
+	var prodOut io.ReadCloser
+	if mode != "pfile" && mode != "pnal" {
+		var err error
+		prodOut, err = producer.StdoutPipe()
+		if err != nil {
+			panic(err)
+		}
+		producer.Stderr = os.Stderr
+		if err := producer.Start(); err != nil {
+			panic(err)
+		}
 	}
 
 	vf := "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30"
@@ -70,7 +84,32 @@ func main() {
 	}
 	complete := false
 	switch mode {
-	case "probe", "probe30", "probenofps", "probevsync", "nobuffer", "burst", "dbg", "shim", "shim2":
+	case "pfile", "pfilell", "pfilefast":
+		decArgs = []string{
+			"-hide_banner", "-loglevel", "error",
+			"-probesize", "32", "-analyzeduration", "0",
+			"-f", inFmt,
+			"-i", "pipe:0",
+		}
+		if mode == "pfilell" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-fflags", "nobuffer", "-flags", "low_delay",
+				"-thread_queue_size", "1",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-f", inFmt,
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "pfilefast" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "65536", "-analyzeduration", "0",
+				"-f", inFmt,
+				"-i", "pipe:0",
+			}
+		}
+	case "probe", "probe30", "probenofps", "probevsync", "nobuffer", "burst", "dbg", "shim", "shim2", "seed":
 		decArgs = []string{
 			"-hide_banner", "-loglevel", "error",
 			"-probesize", "32", "-analyzeduration", "0",
@@ -135,9 +174,9 @@ func main() {
 		}
 		if mode == "shimts" {
 			decArgs = []string{
-				"-hide_banner", "-loglevel", "error",
+				"-hide_banner", "-loglevel", "debug",
 				"-probesize", "32", "-analyzeduration", "0",
-				"-debug", "ts",
+				"-debug_ts",
 				"-f", "h264",
 				"-i", "pipe:0",
 			}
@@ -145,7 +184,26 @@ func main() {
 		if mode == "shimrep" {
 			decArgs = []string{
 				"-hide_banner", "-report",
+				"-loglevel", "info",
 				"-probesize", "32", "-analyzeduration", "0",
+				"-debug_ts",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "shimprobe" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "65536", "-analyzeduration", "0",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "shimprobe1" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "65536", "-analyzeduration", "0",
+				"-framerate", "30",
 				"-f", "h264",
 				"-i", "pipe:0",
 			}
@@ -194,7 +252,7 @@ func main() {
 	}
 	dec := exec.Command("ffmpeg", decArgs...)
 	if mode == "shimrep" {
-		dec.Env = append(os.Environ(), "FFREPORT=file=E:\\SCRIPTS\\Servers\\My_Cam\\data\\shimrep.log:level=info")
+		dec.Dir = "E:\\SCRIPTS\\Servers\\My_Cam\\data"
 	}
 	decIn, err := dec.StdinPipe()
 	if err != nil {
@@ -205,16 +263,38 @@ func main() {
 		panic(err)
 	}
 	dec.Stderr = os.Stderr
-	if len(os.Args) > 4 {
-		f, _ := os.Create(os.Args[4])
-		dec.Stderr = f
-		defer f.Close()
+	start := time.Now()
+	if len(os.Args) > 4 && os.Args[4] != "" {
+		stderrW, stderrR, err := os.Pipe()
+		if err != nil {
+			panic(err)
+		}
+		dec.Stderr = stderrW
+		go func() {
+			logf, _ := os.Create(os.Args[4])
+			if logf != nil {
+				defer logf.Close()
+			}
+			br := bufio.NewReader(stderrR)
+			for {
+				line, err := br.ReadString('\n')
+				if len(line) > 0 {
+					ts := time.Since(start).Milliseconds()
+					if logf != nil {
+						fmt.Fprintf(logf, "%6dms %s", ts, line)
+					}
+					if line[len(line)-1] != '\n' && err != nil {
+						break
+					}
+				}
+				if err != nil {
+					break
+				}
+			}
+		}()
 	}
 	if err := dec.Start(); err != nil {
 		panic(err)
-	}
-	if mode == "shimrep" {
-		dec.Env = append(os.Environ(), "FFREPORT=file=E:\\SCRIPTS\\Servers\\My_Cam\\data\\shimrep.log:level=info")
 	}
 
 	frameSize := 1280 * 720 * 2
@@ -248,26 +328,59 @@ func main() {
 		}
 	}()
 
-	reader, err := h264reader.NewReader(prodOut)
-	if err != nil {
-		panic(err)
+	var reader *h264reader.H264Reader
+	var fsrc *os.File
+	if mode == "pfile" || mode == "pfilell" || mode == "pfilefast" || mode == "pnal" {
+		f, err := os.Open(path)
+		if err != nil {
+			panic(err)
+		}
+		fsrc = f
+		reader, err = h264reader.NewReader(fsrc)
+		if err != nil {
+			panic(err)
+		}
+	} else {
+		var err error
+		reader, err = h264reader.NewReader(prodOut)
+		if err != nil {
+			panic(err)
+		}
 	}
 
-	start := time.Now()
 	var buf []byte
 	firstWrite := time.Time{}
 	nalCount := 0
+	seedFrames := 0
+	burstDone := mode != "pburst"
+	burstStart := time.Now()
+	var dumpFile *os.File
 	writeAll := func() {
 		if len(buf) == 0 {
 			return
 		}
-		if _, err := decIn.Write(buf); err != nil {
+		if mode == "shimsp" || mode == "pburst" {
+			split := 65536
+			for off := 0; off < len(buf); off += split {
+				end := off + split
+				if end > len(buf) {
+					end = len(buf)
+				}
+				if _, err := decIn.Write(buf[off:end]); err != nil {
+					fmt.Printf("dec write err: %v\n", err)
+					break
+				}
+			}
+		} else if _, err := decIn.Write(buf); err != nil {
 			fmt.Printf("dec write err: %v\n", err)
+		}
+		if dumpFile != nil {
+			dumpFile.Write(buf)
 		}
 		buf = nil
 	}
 
-	shim := mode == "shim" || mode == "shim2" || mode == "shimdbg" || mode == "shim1" || mode == "shim1q" || mode == "shimts" || mode == "shimrep"
+	shim := mode == "shim" || mode == "shim2" || mode == "shimdbg" || mode == "shim1" || mode == "shim1q" || mode == "shimts" || mode == "shimrep" || mode == "shimprobe" || mode == "shimprobe1" || mode == "pnal" || mode == "shimsp" || mode == "pburst"
 	shimPeriod := time.Millisecond * 100
 	if mode == "shim2" {
 		shimPeriod = time.Millisecond * 200
@@ -280,19 +393,56 @@ func main() {
 		shimTick = time.NewTicker(shimPeriod)
 		defer shimTick.Stop()
 	}
-	var dumpFile *os.File
-	dumpDone := false
 	if shim {
-		dumpFile, _ = os.Create("E:\\SCRIPTS\\Servers\\My_Cam\\data\\harness.nals.bin")
+		dumpFile, _ = os.Create("E:\\SCRIPTS\\Servers\\My_Cam\\data\\harness_full.nals.bin")
 		defer dumpFile.Close()
 	}
 
 	finishAt := time.Now().Add(time.Duration(runSecs) * time.Second)
+	if mode == "pfile" {
+		fi, _ := fsrc.Stat()
+		chunk := fi.Size() / int64(runSecs) / 10
+		if chunk < 8192 {
+			chunk = 8192
+		}
+		chunkBuf := make([]byte, chunk)
+		interval := 100 * time.Millisecond
+		if paceMs > 0 {
+			interval = time.Duration(paceMs) * time.Millisecond
+		}
+		for {
+			rd, err := fsrc.Read(chunkBuf)
+			if rd > 0 {
+				if _, werr := decIn.Write(chunkBuf[:rd]); werr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+			if paceMs < 0 {
+				continue
+			}
+			select {
+			case <-time.After(interval):
+			case <-time.After(2 * time.Second):
+			}
+		}
+		goto done
+	}
 	for {
 		if shim {
+			if mode == "pburst" && !burstDone {
+				if len(buf) >= 400*1024 || time.Since(burstStart) > 2500*time.Millisecond {
+					burstDone = true
+					writeAll()
+				}
+			}
 			select {
 			case <-shimTick.C:
-				writeAll()
+				if burstDone {
+					writeAll()
+				}
 				continue
 			default:
 			}
@@ -310,7 +460,13 @@ func main() {
 		}
 		typ := nal.Data[0] & 0x1f
 		if typ >= 1 && typ <= 5 && len(buf) > 0 {
-			if !shim {
+			if mode == "seed" && seedFrames < 60 {
+				// hold: accumulate the first 60 frames (2s), don't write yet
+				seedFrames++
+				if seedFrames == 60 {
+					writeAll()
+				}
+			} else if !shim {
 				writeAll()
 				if mode != "fast" {
 					time.Sleep(time.Second / 30)
@@ -322,16 +478,13 @@ func main() {
 		}
 		buf = append(buf, startCode...)
 		buf = append(buf, nal.Data...)
-		if dumpFile != nil && !dumpDone && len(buf) >= 8000 {
-			dumpFile.Write(buf)
-			dumpDone = true
-		}
 		if typ == 5 && firstWrite.IsZero() {
 			firstWrite = time.Now()
 			firstWriteNano.Store(firstWrite.UnixNano() - start.UnixNano())
 		}
 	}
 	writeAll()
+done:
 	select {
 	case <-reported:
 	case <-time.After(10 * time.Second):
@@ -340,7 +493,9 @@ func main() {
 	_ = decIn.Close()
 	_ = dec.Process.Kill()
 	_, _ = dec.Process.Wait()
-	_ = producer.Process.Kill()
-	_, _ = producer.Process.Wait()
+	if mode != "pfile" {
+		_ = producer.Process.Kill()
+		_, _ = producer.Process.Wait()
+	}
 	fmt.Printf("mode=%s done (total %.1fs)\n", mode, time.Since(start).Seconds())
 }
