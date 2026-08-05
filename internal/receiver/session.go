@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -116,6 +117,13 @@ func newSession(id string, m *Manager) (*Session, error) {
 			if s.Stats.RxPackets.Load() == 1 {
 				log.Printf("session %s: first RTP packet received", s.ID)
 			}
+			if s.Stats.RxPackets.Load() <= 20 {
+				pt := byte(0)
+				if len(pkt.Payload) > 0 {
+					pt = pkt.Payload[0] & 0x1f
+				}
+				log.Printf("session %s: pkt#%d pt=%d plen=%d", s.ID, s.Stats.RxPackets.Load(), pt, len(pkt.Payload))
+			}
 			nalu, err := s.dep.Unmarshal(pkt.Payload)
 			// A zero-length NAL means a partial FU-A unit that did not finish
 			// in this packet; nothing is emitted yet.
@@ -131,6 +139,15 @@ func newSession(id string, m *Manager) (*Session, error) {
 					typ = nalu[4] & 0x1f
 				}
 				log.Printf("session %s: nal#%d type=%d len=%d", s.ID, s.Stats.Nalus.Load(), typ, len(nalu))
+			}
+			if s.Stats.Nalus.Load() <= 6 {
+				f, _ := os.OpenFile("E:\\SCRIPTS\\Servers\\My_Cam\\data\\firstnals.bin", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+				if f != nil {
+					f.Write([]byte(fmt.Sprintf("--- nalu#%d ---\n", s.Stats.Nalus.Load())))
+					f.Write(nalu)
+					f.Write([]byte("\n"))
+					f.Close()
+				}
 			}
 			if s.Stats.Nalus.Load()%250 == 0 {
 				log.Printf("session %s: rx=%d rxbytes=%d nals=%d", s.ID, s.Stats.RxPackets.Load(), s.Stats.RxBytes.Load(), s.Stats.Nalus.Load())
