@@ -24,6 +24,7 @@ type yuy2Sink struct {
 	once       sync.Once
 	wg         sync.WaitGroup
 	fwdOK      atomic.Bool
+	firstLog   sync.Once
 }
 
 func newYuy2Sink(frameBytes int, vw *virtualcam.Writer, mjpeg io.WriteCloser) *yuy2Sink {
@@ -71,6 +72,9 @@ func (s *yuy2Sink) run(src io.Reader) {
 
 // publish commits one full frame to the ring and forwards it to the encoder.
 func (s *yuy2Sink) publish(frame []byte) {
+	s.firstLog.Do(func() {
+		log.Printf("vcam: first decoded frame published to ring")
+	})
 	if s.w != nil {
 		if err := s.w.Write(frame); err != nil {
 			log.Printf("vcam: ring write: %v", err)

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -255,12 +256,15 @@ func main() {
 
 	frameDur := time.Second / time.Duration(*fps)
 	var buf []byte
+	var firstSample sync.Once
 	flush := func() {
 		if len(buf) == 0 {
 			return
 		}
 		if err := track.WriteSample(media.Sample{Data: buf, Duration: frameDur}); err != nil {
 			log.Printf("write sample: %v", err)
+		} else {
+			firstSample.Do(func() { log.Printf("first media sample written") })
 		}
 		buf = nil
 	}

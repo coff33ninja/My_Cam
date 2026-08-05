@@ -113,11 +113,18 @@ func newSession(id string, m *Manager) (*Session, error) {
 			}
 			s.Stats.RxPackets.Add(1)
 			s.Stats.RxBytes.Add(int64(len(pkt.Payload)))
+			if s.Stats.RxPackets.Load() == 1 {
+				log.Printf("session %s: first RTP packet received", s.ID)
+			}
 			nalu, err := s.dep.Unmarshal(pkt.Payload)
-			if err != nil || nalu == nil {
+			// A zero-length NAL means a partial FU-A unit that did not finish
+			// in this packet; nothing is emitted yet.
+			if err != nil || len(nalu) == 0 {
 				continue
 			}
-			s.Stats.Nalus.Add(1)
+			if s.Stats.Nalus.Add(1) == 1 {
+				log.Printf("session %s: first NAL received (type %d)", s.ID, nalu[0]&0x1f)
+			}
 			if err := dec.WriteNAL(nalu); err != nil {
 				return
 			}
