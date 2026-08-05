@@ -148,6 +148,9 @@ func (w *Writer) FrameBytes() int {
 	return int(w.hdr.frameBytes)
 }
 
+// Name returns the named file-mapping object backing this ring.
+func (w *Writer) Name() string { return w.name }
+
 // Width / Height / FPS return the current geometry.
 func (w *Writer) Width() int  { return int(w.hdr.width) }
 func (w *Writer) Height() int { return int(w.hdr.height) }

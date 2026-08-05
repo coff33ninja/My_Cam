@@ -9,6 +9,33 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// TestVcamOutCloseWithoutClient guards the teardown path: Close() must not
+// hang when ffmpeg never opens the pipe (no client connects).
+func TestVcamOutCloseWithoutClient(t *testing.T) {
+	name := "MyCamVcam_noclient_test"
+	vw, err := virtualcam.New(name, virtualcam.Config{Width: 160, Height: 90, FPS: 30})
+	if err != nil {
+		t.Fatalf("virtualcam.New: %v", err)
+	}
+	defer vw.Close()
+
+	out, err := newVcamOut(vw)
+	if err != nil {
+		t.Fatalf("newVcamOut: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		out.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Close hung with no pipe client")
+	}
+}
+
 // TestVcamOutPipeBridge simulates ffmpeg: a client process (here a goroutine)
 // opens the named pipe and writes rawvideo bytes; the drain loop must split
 // them into fixed-size frames and publish each into the ring buffer.
@@ -20,9 +47,6 @@ func TestVcamOutPipeBridge(t *testing.T) {
 	}
 	defer vw.Close()
 
-	// Temporarily point the bridge at the test mapping. The bridge derives the
-	// pipe name from the writer's DefaultName, so the writer must be created
-	// with the name we read back through.
 	out, err := newVcamOut(vw)
 	if err != nil {
 		t.Fatalf("newVcamOut: %v", err)

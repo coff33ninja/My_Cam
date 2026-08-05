@@ -57,7 +57,7 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 				"-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30",
 				"-c:v", "rawvideo", "-pix_fmt", "yuyv422",
 				"-f", "rawvideo",
-				`\\.\pipe\`+virtualcam.DefaultName,
+				`\\.\pipe\`+vw.Name(),
 			)
 		}
 	}
