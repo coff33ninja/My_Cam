@@ -20,3 +20,4 @@ vcam-mf/*.lib
 vcam-mf/*.exp
 vcam-mf/build/
 *.obj
+.jdk/

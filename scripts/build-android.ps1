@@ -136,7 +136,8 @@ Ensure-Wrapper
 $javaPath = Ensure-Java
 $javaBin = Split-Path $javaPath -Parent
 $env:PATH = "$javaBin;$env:PATH"
-Write-Host "Java: $javaPath ($(& $javaPath -version 2>&1 | Select-Object -First 1))"
+$ver = cmd /c "`"$javaPath`" -version 2>&1" | Select-Object -First 1
+Write-Host "Java: $javaPath ($ver)"
 
 # --- build --------------------------------------------------------------------
 $variant = if ($Release) { 'release' } else { 'debug' }
