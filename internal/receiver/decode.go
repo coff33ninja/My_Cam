@@ -148,6 +148,25 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 	return d, nil
 }
 
+// OutputFPS returns the frames/sec the decoded pipeline is publishing to the
+// ring (0 until the sink has two samples). It feeds the adaptive source-quality
+// controller so a PC that cannot sustain the negotiated source steps it down.
+func (d *H264Decoder) OutputFPS() float64 {
+	if d.sink == nil {
+		return 0
+	}
+	return d.sink.FPS()
+}
+
+// FeedAge returns how long the decoded feed has been publishing frames, or 0
+// if none have reached the ring yet.
+func (d *H264Decoder) FeedAge() time.Duration {
+	if d.sink == nil {
+		return 0
+	}
+	return d.sink.Age()
+}
+
 // WriteNAL queues one NAL unit (Annex-B format, start code included) for the
 // decoder. Returns io.EOF after Close, or a decode error if ffmpeg1 exits.
 func (d *H264Decoder) WriteNAL(nalu []byte) error {

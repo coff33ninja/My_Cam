@@ -5,8 +5,11 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Surface
 import android.view.View
@@ -26,6 +29,7 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
         applyOrientationPolicy()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        observeRotationLock()
 
         StreamService.start(this)
 
@@ -60,19 +64,77 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
     /**
      * Respect the phone's auto-rotate lock: when the user has rotation
      * unlocked, the activity rotates with the device; when the lock is on,
-     * we pin to the current orientation so the camera feed/UI don't flip.
+     * we pin to the locked orientation so the camera feed/UI don't flip.
+     *
+     * Reads both the classic `ACCELEROMETER_ROTATION` flag and, on Android
+     * 13+ (MIUI included), the device-state rotation lock in
+     * `Settings.Secure`. The quick-settings lock on recent MIUI builds can
+     * update the latter without refreshing `ACCELEROMETER_ROTATION`, so we
+     * treat either as authoritative.
      */
     private fun applyOrientationPolicy() {
-        val autoRotate = try {
-            Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION)
-        } catch (e: Settings.SettingNotFoundException) {
-            1
-        }
-        requestedOrientation = if (autoRotate == 0) {
-            ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        val locked = isRotationLocked()
+        requestedOrientation = if (locked) {
+            when (lockedRotation()) {
+                Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                Surface.ROTATION_180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                Surface.ROTATION_270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         } else {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
+    }
+
+    private fun isRotationLocked(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val stateLock = Settings.Secure.getString(
+                contentResolver, "device_state_rotation_lock"
+            )
+            // Colon-delimited "<posture>:<value>:..." pairs. For a handset the
+            // current posture is 0; value 1 = locked, 2 = unlocked, 0 = ignored.
+            if (stateLock != null) {
+                val pairs = stateLock.split(":")
+                if (pairs.size >= 2 && pairs[0] == "0") {
+                    when (pairs[1]) {
+                        "1" -> return true
+                        "2" -> return false
+                    }
+                }
+            }
+        }
+        return try {
+            Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION) == 0
+        } catch (e: Settings.SettingNotFoundException) {
+            false
+        }
+    }
+
+    private fun lockedRotation(): Int = try {
+        Settings.System.getInt(contentResolver, Settings.System.USER_ROTATION)
+    } catch (e: Settings.SettingNotFoundException) {
+        Surface.ROTATION_0
+    }
+
+    private val rotationObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            applyOrientationPolicy()
+        }
+    }
+
+    private fun observeRotationLock() {
+        contentResolver.registerContentObserver(
+            Settings.System.CONTENT_URI, true, rotationObserver
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            contentResolver.registerContentObserver(
+                Settings.Secure.CONTENT_URI, true, rotationObserver
+            )
+        }
+    }
+
+    private fun stopObservingRotationLock() {
+        contentResolver.unregisterContentObserver(rotationObserver)
     }
 
     @Suppress("DEPRECATION")
@@ -101,6 +163,7 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
     }
 
     override fun onDestroy() {
+        stopObservingRotationLock()
         controller.removeUi(this)
         controller.detach()
         super.onDestroy()

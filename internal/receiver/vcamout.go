@@ -35,6 +35,15 @@ type yuy2Sink struct {
 	firstLog   sync.Once
 	published  atomic.Bool // has at least one frame reached the ring
 	start      time.Time
+
+	// rate computes output frames/sec between FPS() calls (the quality loop
+	// polls once per tick). It is the PC decode-budget signal for the
+	// adaptive source-quality controller (docs/SPEC.md §7.2, ADR-003).
+	rateMu         sync.Mutex
+	rateLastN      int64
+	rateLastT      time.Time
+	rateFPS        float64
+	firstFrameUnix atomic.Int64 // unix nanos of the first published frame; 0 = none
 }
 
 func newYuy2Sink(frameBytes int, vw *virtualcam.Writer, mjpeg io.WriteCloser) *yuy2Sink {
@@ -90,10 +99,40 @@ func (s *yuy2Sink) run(src io.Reader) {
 	}
 }
 
+// FPS returns the frames/second published since the previous call (0 until a
+// second sample exists). Safe for concurrent use.
+func (s *yuy2Sink) FPS() float64 {
+	n := s.nFrames.Load()
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	now := time.Now()
+	if s.rateLastT.IsZero() {
+		s.rateLastN, s.rateLastT = n, now
+		return 0
+	}
+	d := now.Sub(s.rateLastT).Seconds()
+	if d <= 0 {
+		return s.rateFPS
+	}
+	s.rateFPS = float64(n-s.rateLastN) / d
+	s.rateLastN, s.rateLastT = n, now
+	return s.rateFPS
+}
+
+// Age returns how long the sink has been publishing frames, or 0 if none yet.
+func (s *yuy2Sink) Age() time.Duration {
+	u := s.firstFrameUnix.Load()
+	if u == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, u))
+}
+
 // publish commits one full frame to the ring and forwards it to the encoder.
 func (s *yuy2Sink) publish(frame []byte) {
 	s.firstLog.Do(func() {
 		log.Printf("vcam: first decoded frame published to ring at %v", time.Since(s.start).Round(time.Millisecond))
+		s.firstFrameUnix.Store(time.Now().UnixNano())
 	})
 	n := s.nFrames.Add(1)
 	if n%300 == 0 {

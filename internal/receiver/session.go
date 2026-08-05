@@ -14,7 +14,6 @@ import (
 	"github.com/mycam/mycam/internal/diag"
 	"github.com/mycam/mycam/internal/quality"
 	"github.com/mycam/mycam/internal/virtualcam"
-	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -32,6 +31,7 @@ type Stats struct {
 	RxBytes   atomic.Int64
 	RxPackets atomic.Int64
 	Nalus     atomic.Int64
+	Frames    atomic.Int64
 }
 
 // Session wraps one WebRTC peer connection: it receives the phone's video
@@ -42,7 +42,7 @@ type Session struct {
 
 	pc     *webrtc.PeerConnection
 	frames *FrameStore
-	dep    *codecs.H264Packet
+	asm    *h264Assembler
 
 	mu            sync.Mutex
 	send          func([]byte) error
@@ -73,6 +73,14 @@ type Session struct {
 	// starts conservative until the capability report arrives.
 	q *quality.Controller
 
+	// tele holds the latest phone telemetry snapshot (battery/thermal/encode
+	// fps). The telemetry handler stores it; qualityLoop consumes it each tick
+	// so a single evaluator sees the full signal set (stats + host + decode
+	// fps + phone telemetry) instead of two feeders resetting each other.
+	teleMu        sync.Mutex
+	teleThermal   string
+	teleEncodeFPS int
+
 	// load samples PC host CPU/RAM load on each quality tick.
 	load *diag.Sampler
 
@@ -95,7 +103,7 @@ func newSession(id string, m *Manager) (*Session, error) {
 		manager: m,
 		pc:      pc,
 		frames:  NewFrameStore(),
-		dep:     &codecs.H264Packet{},
+		asm:     &h264Assembler{},
 		vcam:    vcam,
 		load:    &diag.Sampler{},
 		quit:    make(chan struct{}),
@@ -141,6 +149,11 @@ func newSession(id string, m *Manager) (*Session, error) {
 			if s.Stats.RxPackets.Load() == 1 {
 				log.Printf("session %s: first RTP packet received", s.ID)
 			}
+			if pkt.Marker {
+				if n := s.Stats.Frames.Add(1); n == 1 || n%300 == 0 {
+					log.Printf("session %s: frames=%d nals=%d rx=%d", s.ID, n, s.Stats.Nalus.Load(), s.Stats.RxPackets.Load())
+				}
+			}
 			if s.Stats.RxPackets.Load() <= 20 {
 				pt := byte(0)
 				if len(pkt.Payload) > 0 {
@@ -148,10 +161,10 @@ func newSession(id string, m *Manager) (*Session, error) {
 				}
 				log.Printf("session %s: pkt#%d pt=%d plen=%d", s.ID, s.Stats.RxPackets.Load(), pt, len(pkt.Payload))
 			}
-			nalu, err := s.dep.Unmarshal(pkt.Payload)
-			// A zero-length NAL means a partial FU-A unit that did not finish
-			// in this packet; nothing is emitted yet.
-			if err != nil || len(nalu) == 0 {
+			nalu := s.asm.unmarshal(pkt.Payload, pkt.SequenceNumber)
+			// A nil NAL means a partial FU-A unit that did not finish in this
+			// packet, or a unit dropped due to packet loss; nothing is emitted.
+			if len(nalu) == 0 {
 				continue
 			}
 			if s.Stats.Nalus.Add(1) == 1 {
@@ -209,10 +222,10 @@ func newSession(id string, m *Manager) (*Session, error) {
 				hook(r)
 			}
 		}, func(t *control.Telemetry) {
-			s.feedQuality(quality.Input{
-				ThermalState: t.ThermalState,
-				EncodeFPS:    t.EncodeFPS,
-			})
+			s.teleMu.Lock()
+			s.teleThermal = t.ThermalState
+			s.teleEncodeFPS = t.EncodeFPS
+			s.teleMu.Unlock()
 		}, func(r *control.SystemCheckResult) {
 			if r == nil {
 				return
@@ -473,19 +486,40 @@ func (s *Session) feedQuality(in quality.Input) {
 	}
 }
 
-// qualityLoop polls WebRTC stats and feeds the adaptive controller so
-// sustained network degradation triggers a source downgrade (SPEC §6).
+// qualityLoop polls WebRTC stats, host load, PC decode throughput, and the
+// phone's telemetry snapshot, and feeds one combined sample to the adaptive
+// controller so sustained degradation (network, thermal, or PC decode budget)
+// triggers a source downgrade (SPEC §6, §7.2, ADR-003).
 func (s *Session) qualityLoop() {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
+	tick := 0
 	for {
 		select {
 		case <-s.quit:
 			return
 		case <-t.C:
+			tick++
 			in := statsInput(s.pc.GetStats())
 			in.CPUPercent = s.load.CPUPercent()
 			in.RAMPercent = s.load.RAMPercent()
+			s.teleMu.Lock()
+			in.ThermalState = s.teleThermal
+			in.EncodeFPS = s.teleEncodeFPS
+			s.teleMu.Unlock()
+			// PC decode budget (SPEC §7.2): the ring only advances as fast as
+			// the decode pipeline sustains. Ignore the startup ramp (~6s to the
+			// first frame) so a slow warm-up is not mistaken for a slow PC.
+			s.mu.Lock()
+			dec := s.decoder
+			s.mu.Unlock()
+			if dec != nil && dec.FeedAge() > 4*time.Second {
+				in.DecodeFPS = dec.OutputFPS()
+			}
+			if tick%5 == 0 {
+				log.Printf("session %s: quality sample decode=%.1f loss=%.1f%% rtt=%.0fms cpu=%.0f%% thermal=%s enfps=%d",
+					s.ID, in.DecodeFPS, in.LossPct, in.RTTMS, in.CPUPercent, in.ThermalState, in.EncodeFPS)
+			}
 			s.feedQuality(in)
 		}
 	}

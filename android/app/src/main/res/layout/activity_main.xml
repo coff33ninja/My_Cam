@@ -75,17 +75,25 @@
         <Button
             android:id="@+id/btn_switch"
             style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
             android:layout_marginStart="12dp"
-            android:text="@string/btn_switch" />
+            android:drawableTint="#FFFFFF"
+            android:drawableTop="@drawable/ic_switch"
+            android:text="@string/btn_switch"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/btn_torch"
             style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
             android:layout_marginStart="12dp"
-            android:text="@string/btn_torch" />
+            android:drawableTint="#FFFFFF"
+            android:drawableTop="@drawable/ic_torch"
+            android:text="@string/btn_torch"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp" />
     </LinearLayout>
 </FrameLayout>

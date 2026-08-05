@@ -34,14 +34,16 @@ type Size struct {
 }
 
 // Input is one evaluation sample, combining PC-side network stats (from
-// WebRTC GetStats), PC-side host load (diag.Sampler), and phone-side
-// telemetry (control.Telemetry).
+// WebRTC GetStats), PC-side host load (diag.Sampler), PC-side decode
+// throughput (the ring publish rate), and phone-side telemetry
+// (control.Telemetry).
 type Input struct {
 	RTTMS        float64
 	LossPct      float64
 	JitterMS     float64
 	CPUPercent   float64 // PC host busy CPU, 0-100; 0 = unknown
 	RAMPercent   float64 // PC host memory in use, 0-100; 0 = unknown
+	DecodeFPS    float64 // PC output frames/sec reaching the virtual camera; 0 = unknown
 	ThermalState string  // nominal | light | severe | shutdown; "" = unknown
 	EncodeFPS    int     // 0 = unknown
 }
@@ -60,9 +62,11 @@ type Config struct {
 	RAMUpgradePct     float64 // memory-in-use percent that blocks recovery; 0 = disabled
 	ThermalDowngrade  string  // "light" | "severe" | "shutdown"; "" = never
 	EncodeFPSRatio    float64
+	DecodeFPSRatio    float64       // PC output fps must be >= ratio*step.FPS or the source steps down (0 = disabled)
 	SustainSamples    int           // consecutive bad samples to step down
 	RecoverSamples    int           // consecutive good samples to step up
 	Cooldown          time.Duration // minimum time between changes
+	DowngradeLockout  time.Duration // upgrades suppressed for this long after a downgrade (anti-flap)
 }
 
 // DefaultConfig returns thresholds for a typical LAN/Wi-Fi/5G session.
@@ -80,9 +84,11 @@ func DefaultConfig() Config {
 		RAMUpgradePct:     85,
 		ThermalDowngrade:  "severe",
 		EncodeFPSRatio:    0.8,
+		DecodeFPSRatio:    0.7,
 		SustainSamples:    5,
 		RecoverSamples:    5,
 		Cooldown:          3 * time.Second,
+		DowngradeLockout:  20 * time.Second,
 	}
 }
 
@@ -109,11 +115,12 @@ type Controller struct {
 	ceiling int
 	cfg     Config
 
-	mu         sync.Mutex
-	idx        int
-	bad, good  int
-	lastChange time.Time
-	now        func() time.Time
+	mu             sync.Mutex
+	idx            int
+	bad, good      int
+	lastChange     time.Time
+	noUpgradeUntil time.Time
+	now            func() time.Time
 }
 
 // NewController builds a controller over ladder (ordered high -> low, so the
@@ -208,9 +215,11 @@ func (c *Controller) Evaluate(in Input) Decision {
 		c.idx++
 		c.bad, c.good = 0, 0
 		c.lastChange = now
+		c.noUpgradeUntil = now.Add(c.cfg.DowngradeLockout)
 		return Decision{Action: ActionDowngrade, Index: c.idx, Reason: reason}
 	}
-	if good && c.good >= c.cfg.RecoverSamples && c.idx > c.ceiling && cooldownOK {
+	if good && c.good >= c.cfg.RecoverSamples && c.idx > c.ceiling && cooldownOK &&
+		(c.cfg.DowngradeLockout <= 0 || now.After(c.noUpgradeUntil)) {
 		c.idx--
 		c.bad, c.good = 0, 0
 		c.lastChange = now
@@ -247,6 +256,12 @@ func (c *Controller) degraded(in Input) (bool, string) {
 			reasons = append(reasons, fmt.Sprintf("encode fps %d < %.0f", in.EncodeFPS, c.cfg.EncodeFPSRatio*float64(step.FPS)))
 		}
 	}
+	if c.cfg.DecodeFPSRatio > 0 && in.DecodeFPS > 0 {
+		step := c.ladder[c.idx]
+		if step.FPS > 0 && in.DecodeFPS < c.cfg.DecodeFPSRatio*float64(step.FPS) {
+			reasons = append(reasons, fmt.Sprintf("pc decode fps %.0f < %.0f", in.DecodeFPS, c.cfg.DecodeFPSRatio*float64(step.FPS)))
+		}
+	}
 	if len(reasons) == 0 {
 		return false, ""
 	}
@@ -276,6 +291,12 @@ func (c *Controller) healthy(in Input) bool {
 	if c.cfg.EncodeFPSRatio > 0 && in.EncodeFPS > 0 {
 		step := c.ladder[c.idx]
 		if step.FPS > 0 && float64(in.EncodeFPS) < c.cfg.EncodeFPSRatio*float64(step.FPS) {
+			return false
+		}
+	}
+	if c.cfg.DecodeFPSRatio > 0 && in.DecodeFPS > 0 {
+		step := c.ladder[c.idx]
+		if step.FPS > 0 && in.DecodeFPS < c.cfg.DecodeFPSRatio*float64(step.FPS) {
 			return false
 		}
 	}

@@ -372,7 +372,7 @@ class StreamController private constructor(context: Context) {
             }
             MsgTypes.SET_QUALITY -> {
                 val p = Params.setQuality(obj.optJSONObject("params") ?: JSONObject())
-                mainHandler.post { setQuality(p.width, p.height, p.fps) }
+                mainHandler.post { setQuality(p.width, p.height, p.fps, p.bitrate) }
             }
             MsgTypes.SYSTEM_CHECK -> {
                 val p = Params.systemCheck(obj.optJSONObject("params") ?: JSONObject())
@@ -383,11 +383,19 @@ class StreamController private constructor(context: Context) {
         }
     }
 
-    /** set_quality: rebind analysis at the negotiated resolution. */
-    private fun setQuality(newWidth: Int, newHeight: Int, newFps: Int) {
+    /**
+     * set_quality: apply the negotiated quality. The bitrate cap is applied via
+     * the WebRTC sender parameters (bitrate-first degradation step); the
+     * resolution/fps change rebinds analysis so the MediaCodec encoder restarts
+     * at the new geometry.
+     */
+    private fun setQuality(newWidth: Int, newHeight: Int, newFps: Int, newBitrateBps: Int) {
         width = newWidth.coerceAtLeast(160)
         height = newHeight.coerceAtLeast(120)
         fps = newFps.coerceIn(5, 60)
+        if (newBitrateBps > 0) {
+            webrtc?.setVideoMaxBitrate(newBitrateBps)
+        }
         val pv = previewView ?: return
         val lo = lifecycleOwner ?: return
         cameraController.setAnalysisResolution(pv, lo, currentConsumer(), width, height, fps)
