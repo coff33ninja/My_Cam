@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-08-05
-- Updated: 2026-08-05 (Phase 2 research tracks resolved — §"Phase 2 resolution")
+- Updated: 2026-08-05 (Phase 2 resolution; MF backend implemented + verified — §"Implementation status")
 
 ## Context
 
@@ -39,11 +39,11 @@ across the two Windows capture APIs:
    (no admin) as a video capture device under
    `HKCU\Software\Classes\CLSID\{CLSID_VideoInputDeviceCategory}\Instance\{clsid}`.
    Visible to DirectShow consumers (SPEC track 2 below).
-2. **Media Foundation virtual camera** via `MFCreateVirtualCamera(
+2. **Media Foundation virtual camera** (`vcam-mf/`) via `MFCreateVirtualCamera(
    MFVirtualCameraType_SoftwareCameraSource, ...)` (Windows 11 22H2 build
    22621+; dev machine 26200 qualifies). Visible to Media Foundation
-   consumers. The camera's CLSID resolves to a software MFT that reads the
-   same ring.
+   consumers. The camera's CLSID resolves to a software media source that
+   reads the same ring.
 
 ### Track 2 — Consumer compatibility (measured/verified where possible)
 
@@ -66,6 +66,36 @@ produces YUY2 frames into the `MyCamVcam` named file mapping (§5 contract in
 `internal/virtualcam/vcam_ring.h`), and both native backends consume it. No
 ffmpeg/MF sink required. Ring consumers must open the mapping read-write for
 the atomic-load protocol (ADR-004).
+
+## Implementation status (2026-08-05)
+
+MF backend implemented in `vcam-mf/` and verified by
+`scripts/verify-vcam-mf.ps1` (PASS). Verified in-process: full source
+contract (`IMFMediaSourceEx`, `IMFGetService`, `IKsControl`,
+`IMFSampleAllocatorControl`), stream attributes (`PINNAME_VIDEO_CAPTURE`,
+frameserver-shared), single selected stream (YUY2 1280×720@30), and 12/12
+full-size samples carrying real ring content. Verified at system level: the
+device "MyCam Camera (Windows Virtual Camera)" is created and enumerable via
+`MFEnumDeviceSources`.
+
+Two environment facts had to be discovered the hard way and are now codified
+in the verify script:
+
+1. **The FrameServer service must be running.** On machines with no physical
+   camera the `Windows Camera Frame Server` (`FrameServer`) and
+   `FrameServerMonitor` services are Stopped/Manual. With them stopped,
+   `IMFVirtualCamera::Start` fails with `ERROR_PATH_NOT_FOUND`. Start once as
+   admin: `Start-Service FrameServer; Start-Service FrameServerMonitor`.
+2. **The source CLSID must be registered machine-wide (HKLM).** FrameServer
+   runs as `NT AUTHORITY\LocalService`, which only reads the machine-wide COM
+   class table. A per-user (HKCU) `regsvr32` is invisible to it and `Start`
+   fails. `DllRegisterServer` therefore writes HKLM when elevated (falling
+   back to HKCU for non-elevated same-user use); `verify-vcam-mf.ps1` runs
+   the registration elevated (one UAC prompt).
+
+FrameServer activation itself (the full pipeline: app → FrameServer →
+source → ring) is not exercised by the harness; the remaining acceptance gate
+is opening the device in a real consumer app (SPEC §12 Phase 2).
 
 ## Cross-references
 

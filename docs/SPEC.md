@@ -283,7 +283,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 ### Phase 2 — Virtual camera & audio
 - [ ] "Phone Camera" appears as a selectable camera in Discord/OBS/Teams without OBS running
   - [ ] DirectShow backend (`vcam-filter/`): appears in OBS win-dshow and Discord
-  - [ ] Media Foundation backend (`MFCreateVirtualCamera`): appears in Teams
+  - [x] Media Foundation backend (`MFCreateVirtualCamera`): implemented and verified — device "MyCam Camera" registers and enumerates via `MFEnumDeviceSources`; the harness activates the source in-process and pulls full-size ring frames (`scripts/verify-vcam-mf.ps1`; Teams appearance under the parent bullet)
   - [x] Filter consumes the live `MyCamVcam` ring and delivers the decoded feed (verified in-process via `scripts/verify-vcam.ps1`; real-app appearance under the parent bullet)
 - [ ] Mic audio streams; toggle works
 - [ ] PC webcam is enumerable as its own source; "Phone Camera" and "PC Camera" coexist

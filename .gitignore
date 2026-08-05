@@ -13,3 +13,8 @@ vcam-filter/*.obj
 vcam-filter/*.lib
 vcam-filter/*.exp
 vcam-filter/build/
+vcam-mf/*.obj
+vcam-mf/*.lib
+vcam-mf/*.exp
+vcam-mf/build/
+*.obj

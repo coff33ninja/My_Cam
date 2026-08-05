@@ -10,7 +10,7 @@ Android phone → WebRTC → Windows PC, exposed as a native virtual camera. Cam
 
 ## 2. Current state in one paragraph
 
-The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` encodes a test pattern with x264, streams H.264 over WebRTC/UDP, `mycam` decodes it via an ffmpeg subprocess pipeline, publishes YUY2 frames into a shared-memory ring, and serves an MJPEG preview + dashboard over HTTP. First-frame latency was debugged from 6.7s down to ~616ms (sustained ~29fps); root cause was sender-side per-slice pacing, now fixed (FINDINGS_phase1.md). The DirectShow virtual camera filter (`vcam-filter/`) is implemented and **verified end-to-end**: `scripts/verify-vcam.ps1` starts the ring producer, builds a filter→renderer graph, and confirms real YUY2 1280×720@30 ring content flows at ~30fps (ADR-004 documents the ring-mapping trap it exposed). The Media Foundation virtual camera backend is designed but **not yet implemented**. Quality adaptation engine and PC diagnostics are implemented with tests.
+The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` encodes a test pattern with x264, streams H.264 over WebRTC/UDP, `mycam` decodes it via an ffmpeg subprocess pipeline, publishes YUY2 frames into a shared-memory ring, and serves an MJPEG preview + dashboard over HTTP. First-frame latency was debugged from 6.7s down to ~616ms (sustained ~29fps); root cause was sender-side per-slice pacing, now fixed (FINDINGS_phase1.md). The DirectShow virtual camera filter (`vcam-filter/`) is implemented and **verified end-to-end**: `scripts/verify-vcam.ps1` starts the ring producer, builds a filter→renderer graph, and confirms real YUY2 1280×720@30 ring content flows at ~30fps (ADR-004 documents the ring-mapping trap it exposed). The Media Foundation virtual camera backend (`vcam-mf/`) is implemented and **verified**: `scripts/verify-vcam-mf.ps1` registers a persistent "MyCam Camera" device via `MFCreateVirtualCamera`, confirms it enumerates through `MFEnumDeviceSources`, and the in-process harness activates the source, installs an allocator, and pulls 12 full 1280×720 YUY2 frames carrying real ring content. Two environment quirks were discovered and are documented in ADR-002: the FrameServer service must be running, and the source CLSID must be registered machine-wide (HKLM) because FrameServer runs as a service account. Quality adaptation engine and PC diagnostics are implemented with tests.
 
 ## 3. Working binaries
 
@@ -42,14 +42,19 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 - Build artifacts (`*.obj`, `*.lib`, `*.exp`, `build/`) are gitignored.
 - Remaining: real-app appearance (OBS/Discord) — the harness proves in-process delivery, not that a consumer app enumerates the device (SPEC §12 Phase 2).
 
-### Media Foundation virtual camera — designed, not implemented
-- ADR-002 track: `MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, ...)` (Win11 22H2 22621+), CLSID resolves to a software MFT reading the same ring. Needed for Teams/Chromium/Camera-app consumers (DirectShow-only cameras are invisible to MF).
+### Media Foundation virtual camera — implemented and verified
+- `vcam-mf/mycamsource.cpp` — software media source (`IMFMediaSourceEx + IMFGetService + IKsControl + IMFSampleAllocatorControl`) activated by CLSID as a FrameServer virtual camera; reads the newest committed frame from the ring (read-write mapping, ADR-004) and delivers YUY2 1280×720@30 with black-watchdog fallback. STL-free (see ADR-002 environment defect).
+- `vcam-mf/tests/mf-smoketest.cpp` — in-process harness: activates the source, checks the full contract (interfaces, stream attributes `PINNAME_VIDEO_CAPTURE`/frameserver-shared, selected single stream, media type), installs an allocator via `MFCreateVideoSampleAllocatorEx`, starts it, pulls 12 samples (12/12, 1843200 B each) and verifies real ring content. Exit 0 = PASS.
+- `vcam-mf/tests/vcam-register.cpp` — registers/activates the device via `MFCreateVirtualCamera`/`IMFVirtualCamera::Start` (System lifetime, CurrentUser access) and verifies enumeration via `MFEnumDeviceSources`. `-remove` unregisters, `-check` only enumerates.
+- `scripts/verify-vcam-mf.ps1` — one-command reproducible verification: builds the DLL, registers the CLSID machine-wide (elevated regsvr32, UAC), builds+starts `tmp/ringwriter`, registers the device, runs the harness, reports PASS/FAIL. Device is left registered for real-app checks; `-RemoveDevice` cleans it up.
+- `scripts/build-vcam-mf.ps1` — MSVC build (links `mfplat mfsensorgroup mfuuid ole32 oleaut32 advapi32 user32`) → `vcam-mf/build/mycamsource.dll`.
+- Remaining: real-app appearance (Teams/Chromium/Camera app) — the harness proves in-process delivery + enumeration; FrameServer full-pipeline streaming needs a real consumer (SPEC §12 Phase 2).
 
 ### Consumer matrix (ADR-002, resolved)
 | Consumer | API | Backend |
 | --- | --- | --- |
 | OBS (win-dshow), Discord | DirectShow | filter (done) |
-| Teams, Chromium, Camera app | Media Foundation | MF vcam (todo) |
+| Teams, Chromium, Camera app | Media Foundation | MF vcam (done, real-app check pending) |
 
 ## 6. Docs
 
@@ -66,7 +71,7 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 ## 7. What is NOT done yet (gaps)
 
 - **Android app** — `android/app` is empty. The whole product intent is phone-first; the sender is a test stand-in.
-- **Media Foundation virtual camera backend** — designed only. Phase 2 acceptance (Teams) depends on it.
+- **Real-app acceptance of both virtual cameras** — harnesses prove in-process delivery + enumeration; opening the device in a real consumer app (OBS/Discord for DS, Teams/Chromium/Camera app for MF) is the final Phase 2 gate.
 - **Compositor** (`filter_complex` layouts) — SPEC Phase 3, not started.
 - **Capability engine recommendation/self-learning UX** — store + control report exist; recommendation surfacing in the dashboard is minimal.
 - **Audio** (Opus mic) — control surface exists; no end-to-end test.
@@ -95,6 +100,12 @@ regsvr32 vcam-filter\build\mycamfilter.ax
 
 # One-command end-to-end verification (builds filter+producer+harness, runs, PASS/FAIL)
 powershell -File scripts/verify-vcam.ps1
+
+# MF virtual camera: verify (registers HKLM CLSID via UAC, registers the device, runs harness)
+powershell -File scripts/verify-vcam-mf.ps1
+# Real-app check: keep tmp\ringwriter running, open "MyCam Camera" in Teams/browser.
+# One-time admin prerequisites (no physical camera present):
+#   Start-Service FrameServer; Start-Service FrameServerMonitor
 ```
 
 ## Cross-references
