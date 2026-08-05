@@ -218,6 +218,7 @@ private:
     IMFMediaType *m_spMediaType;
 
     RingReader m_ring;
+    ULONGLONG m_lastRingRetryMs;
     uint32_t m_width;
     uint32_t m_height;
     uint32_t m_fps;
@@ -380,6 +381,7 @@ MyCamMediaStream::MyCamMediaStream(MyCamMediaSource *pParent, DWORD dwStreamId)
       m_spSampleAllocator(nullptr),
       m_bAllocatorInitialized(FALSE),
       m_spMediaType(nullptr),
+      m_lastRingRetryMs(0),
       m_width(kDefaultWidth),
       m_height(kDefaultHeight),
       m_fps(kDefaultFps),
@@ -556,6 +558,16 @@ STDMETHODIMP MyCamMediaStream::GetStreamDescriptor(IMFStreamDescriptor **ppStrea
 }
 
 void MyCamMediaStream::_FillFrame(BYTE *pData, LONG pitch, DWORD cbLen) {
+    // The producer may (re)start after this stream activated; re-open the ring
+    // on a throttled interval when it is not currently attached.
+    if (!m_ring.valid()) {
+        ULONGLONG now = mycamEpochMs();
+        if (m_lastRingRetryMs == 0 || (now - m_lastRingRetryMs) >= 1000) {
+            m_lastRingRetryMs = now;
+            m_ring.open();
+        }
+    }
+
     // Watchdog: the producer's heartbeat is system epoch ms; deliver black
     // when the producer has not committed within 2 seconds (vcam_ring.h).
     bool producerFresh = false;
