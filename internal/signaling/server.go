@@ -382,15 +382,28 @@ func randomToken() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// AdvertisedIP returns the first non-loopback IPv4 address, used for the
-// pairing QR so a phone on the LAN can reach this PC.
+// AdvertisedIP returns an IPv4 address for the pairing QR so a phone on the
+// same network can reach this PC. Tunnels and VPNs (ProTUN, Tailscale,
+// WireGuard, WSL vEthernet, TAP adapters, …) own addresses that look private
+// but are not routable from the phone, so they are excluded first. The best
+// candidate is an RFC1918 private address on a physical broadcast-capable
+// adapter (Ethernet/Wi-Fi); non-RFC1918 and non-broadcast candidates are
+// fallbacks, in that order.
 func AdvertisedIP() (string, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "", err
 	}
+
+	var physical []net.IP // private IPs on broadcast-capable adapters
+	var private []net.IP  // private IPs on any remaining non-tunnel adapter
+	var anyIP  []net.IP   // every other usable address
+
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isTunnelIface(iface.Name) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -403,11 +416,54 @@ func AdvertisedIP() (string, error) {
 				continue
 			}
 			ip4 := ipnet.IP.To4()
-			if ip4 == nil {
+			if ip4 == nil || !isUsableIP(ip4) {
 				continue
 			}
-			return ip4.String(), nil
+			switch {
+			case ip4.IsPrivate() && iface.Flags&net.FlagBroadcast != 0:
+				physical = append(physical, ip4)
+			case ip4.IsPrivate():
+				private = append(private, ip4)
+			default:
+				anyIP = append(anyIP, ip4)
+			}
 		}
 	}
+
+	switch {
+	case len(physical) > 0:
+		return physical[0].String(), nil
+	case len(private) > 0:
+		return private[0].String(), nil
+	case len(anyIP) > 0:
+		return anyIP[0].String(), nil
+	}
 	return "", fmt.Errorf("no suitable LAN IP found")
+}
+
+// tunnelNameHints are lowercase substrings of adapter names that identify
+// tunnel/VPN/virtual adapters. Go's Windows interface enumeration does not set
+// net.FlagPointToPoint, so exclusion must be name-based.
+var tunnelNameHints = []string{
+	"tun", "tap", "vpn", "protun", "proton", "tailscale", "wireguard",
+	"zerotier", "nordlynx", "openvpn", "mullvad", "veth", "vethernet",
+	"utun", "vtun", "wsl", "isatap", "teredo", "6to4",
+}
+
+func isTunnelIface(name string) bool {
+	lower := strings.ToLower(name)
+	for _, h := range tunnelNameHints {
+		if strings.Contains(lower, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// isUsableIP rejects unspecified, link-local (APIPA) and multicast addresses.
+func isUsableIP(ip net.IP) bool {
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+		return false
+	}
+	return true
 }

@@ -110,7 +110,9 @@ Requires JDK 17/21 and the Android SDK 35 (`android/local.properties` →
 the square **Scan QR** button and point at the PC's QR code (a scan frame
 appears over the preview), or open a `mycam://pair?...` link. The **PCs**
 settings screen stores multiple pairing targets so you can reconnect to any PC
-without re-scanning. Device verification is pending (see `docs/STATUS.md`).
+without re-scanning. The camera streams at 1920×1080@30 (H.264, continuous
+autofocus, 10 Mbps encoder ceiling) and the feed stays upright in both portrait
+and landscape. Device verification is pending (see `docs/STATUS.md`).
 
 ## Virtual camera
 

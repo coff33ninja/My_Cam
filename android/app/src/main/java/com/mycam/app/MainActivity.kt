@@ -52,7 +52,7 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
     @Suppress("DEPRECATION")
     private fun currentDisplayRotation(): Int =
         if (Build.VERSION.SDK_INT >= 30) {
-            resources.display.rotation
+            display.rotation
         } else {
             windowManager.defaultDisplay.rotation
         }

@@ -38,8 +38,8 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 
 | Package | Files | Status |
 | --- | --- | --- |
-| `capture` | `CameraController.kt`, `YuvConverter.kt`, `AnalysisFrameConsumer.kt` | CameraX Preview + ImageAnalysis; front/rear switch, torch, linear zoom, resolution/fps rebind; `imageToI420` handles non-contiguous strides; analyzer thread reused across rebinds |
-| `transport` | `WebRtcController.kt`, `WebRtcListener.kt` | H.264 SEND_ONLY peer (codec preferences), `control` data channel, mDNS field trial off, RTCStats outbound-rtp sampler (encode fps/bitrate), teardown |
+| `capture` | `CameraController.kt`, `YuvConverter.kt`, `AnalysisFrameConsumer.kt` | CameraX Preview + ImageAnalysis; front/rear switch, torch, linear zoom, resolution/fps rebind; 1080p default analysis with 720p QR-scan phase; `setOutputImageRotationEnabled` (upright encoded frames — rotation in the pixels, not RTP metadata, which Pion/ffmpeg ignore); display-rotation rebind for portrait/landscape; continuous autofocus via `Camera2Interop`; `imageToI420` handles non-contiguous strides; analyzer thread reused across rebinds |
+| `transport` | `WebRtcController.kt`, `WebRtcListener.kt` | H.264 SEND_ONLY peer (codec preferences), `control` data channel, mDNS field trial off, encoder bitrate cap via sender `RtpParameters.maxBitrateBps` (10 Mbps ceiling; WebRTC rate control drops below it only on transport congestion), RTCStats outbound-rtp sampler (encode fps/bitrate), teardown |
 | `signaling` | `SignalingClient.kt`, `SignalingListener.kt`, `PairingUri.kt` | OkHttp WebSocket to `/ws?token=`; offer/answer/ICE relay; `mycam://pair` URI parse |
 | `control` | `ControlMessage.kt`, `CapabilityReport.kt` | Envelope builder + all MsgTypes; capability_report / telemetry / system_check_result payloads — field-for-field mirror of `internal/control/{control,report}.go` |
 | `probe` | `CapabilityProbe.kt`, `EncodeProbe.kt` | Camera2 characteristics + MediaCodec enumeration (sizes `[w,h,fps]`, hardware_level, capabilities); standalone MediaCodec H.264 encode probe (synthetic motion frames) for the E2E handshake |
@@ -47,9 +47,9 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 | `ui` | `QrScanOverlayView.kt` | Square scan frame (scrim, corner brackets, animated scan line) drawn over the preview while PAIRING so scanning is unmistakable |
 | `settings` | `SettingsActivity.kt`, `PcStore.kt`, `PcConnector.kt` | Multi-PC support: persist host:port targets (SharedPreferences), connect to any saved PC by requesting a fresh token over `POST /api/pair/start` (QR tokens are single-use) |
 | `telemetry` | `DeviceTelemetry.kt` | battery %, battery temp (sticky battery broadcast), Wi-Fi RSSI, thermal state |
-| `core` | `StreamController.kt` | Orchestrator: QR scan → WS signaling → WebRTC (explicit, button-triggered); control dispatch (set_source/torch/quality/zoom/audio, ping→pong, system_check); telemetry loop; stop/fail emit stream_event |
+| `core` | `StreamController.kt` | Orchestrator: QR scan → WS signaling → WebRTC (explicit, button-triggered); 1920×1080@30 streaming default (set_quality degrades it), 720p scan phase; encoder bitrate ceiling; display-rotation forwarding; control dispatch (set_source/torch/quality/zoom/audio, ping→pong, system_check); telemetry loop; stop/fail emit stream_event |
 | `service` | `StreamService.kt` | Foreground `LifecycleService` (camera\|microphone), owns the camera lifecycle so capture survives the activity; notification with Stop action |
-| `MainActivity.kt` + `res/layout/activity_main.xml` | Preview full-screen, square **Scan QR** button, Switch/Torch/Stop, Settings gear, scan-frame overlay, status text, `mycam://` deep link, runtime permissions (camera, mic, notifications) |
+| `MainActivity.kt` + `res/layout/activity_main.xml` | Preview full-screen, square **Scan QR** button, Switch/Torch/Stop, Settings gear, scan-frame overlay, status text, `mycam://` deep link, runtime permissions (camera, mic, notifications); rotation handled via `configChanges` (no activity recreation) + `onConfigurationChanged` → display-rotation rebind |
 
 Build: `powershell -File scripts\build-android.ps1` (or `cd android && .\gradlew.bat :app:assembleDebug --no-daemon --no-watch-fs`) → `app/build/outputs/apk/debug/app-debug.apk` (~50 MB). Requires JDK 17/21 + Android SDK 35 (`local.properties` → `sdk.dir`).
 
@@ -97,7 +97,7 @@ Build: `powershell -File scripts\build-android.ps1` (or `cd android && .\gradlew
 - **Auto-reconnect (SPEC §6)** — not implemented: WS/peer loss puts the phone in ERROR and requires manual re-pair. No exponential-backoff reconnect yet.
 - **`set_source: "off"`** — the constant exists in `control` but the phone ignores it (off = stop streaming is undefined phone-side).
 - **`probe_result`** — the phone does not emit it (legacy settings-probe pass, SPEC §7.3/§7.4 is Phase 4). The E2E handshake uses `system_check`/`system_check_result` (§15.2), which is implemented.
-- **`set_quality` bitrate field** — accepted but unused: WebRTC congestion control drives the encode bitrate (SPEC §5 explicitly allows this).
+- **`set_quality` bitrate field** — accepted but not per-preset: the encoder runs under a fixed 10 Mbps ceiling (`setVideoMaxBitrate`); WebRTC congestion control drives the actual bitrate below it, and resolution/fps presets still rebind the analyzer (SPEC §5 explicitly allows this).
 - **Real-app acceptance of both virtual cameras** — harnesses prove in-process delivery + enumeration; opening the device in a real consumer app (OBS/Discord for DS, Teams/Chromium/Camera app for MF) is the final Phase 2 gate.
 - **Compositor** (`filter_complex` layouts) — SPEC Phase 3, not started.
 - **Capability engine recommendation/self-learning UX** — store + control report exist; recommendation surfacing in the dashboard is minimal.
