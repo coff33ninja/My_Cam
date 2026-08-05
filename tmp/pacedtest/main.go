@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +22,14 @@ func main() {
 	mode := "withfps"
 	if len(os.Args) > 1 {
 		mode = os.Args[1]
+	}
+	paceMs := 0
+	if len(os.Args) > 2 {
+		paceMs, _ = strconv.Atoi(os.Args[2])
+	}
+	shimMs := 0
+	if len(os.Args) > 3 {
+		shimMs, _ = strconv.Atoi(os.Args[3])
 	}
 
 	producer := exec.Command("ffmpeg",
@@ -152,8 +161,8 @@ func main() {
 		panic(err)
 	}
 	dec.Stderr = os.Stderr
-	if len(os.Args) > 2 {
-		f, _ := os.Create(os.Args[2])
+	if len(os.Args) > 4 {
+		f, _ := os.Create(os.Args[4])
 		dec.Stderr = f
 		defer f.Close()
 	}
@@ -216,6 +225,9 @@ func main() {
 	if mode == "shim2" {
 		shimPeriod = time.Millisecond * 200
 	}
+	if shimMs > 0 {
+		shimPeriod = time.Duration(shimMs) * time.Millisecond
+	}
 	var shimTick *time.Ticker
 	if shim {
 		shimTick = time.NewTicker(shimPeriod)
@@ -256,6 +268,9 @@ func main() {
 				if mode != "fast" {
 					time.Sleep(time.Second / 30)
 				}
+			}
+			if paceMs > 0 {
+				time.Sleep(time.Duration(paceMs) * time.Millisecond)
 			}
 		}
 		buf = append(buf, startCode...)
