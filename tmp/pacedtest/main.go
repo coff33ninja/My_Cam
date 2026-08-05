@@ -2,7 +2,7 @@ package main
 
 // Reproduces the server-side decode chain (decode.go ffmpeg1) fed with
 // real-time paced NALs exactly like the sender emits them, to isolate the
-// ~18s first-frame delay seen live.
+// first-frame delay seen live.
 
 import (
 	"bytes"
@@ -52,60 +52,76 @@ func main() {
 		"-f", "h264",
 		"-i", "pipe:0",
 	}
+	complete := false
 	switch mode {
-	case "probe":
+	case "probe", "probe30", "probenofps", "probevsync", "nobuffer", "burst", "dbg", "shim", "shim2":
 		decArgs = []string{
 			"-hide_banner", "-loglevel", "error",
 			"-probesize", "32", "-analyzeduration", "0",
 			"-f", "h264",
 			"-i", "pipe:0",
 		}
-	case "probe30":
+		if mode == "probe30" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-framerate", "30",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "probenofps" {
+			vf = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2"
+		}
+		if mode == "probevsync" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-fps_mode", "passthrough",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "nobuffer" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-fflags", "nobuffer",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "dbg" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "debug",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+	case "plain":
 		decArgs = []string{
 			"-hide_banner", "-loglevel", "error",
 			"-probesize", "32", "-analyzeduration", "0",
-			"-framerate", "30",
 			"-f", "h264",
 			"-i", "pipe:0",
+			"-map", "0:v:0",
+			"-c:v", "rawvideo", "-pix_fmt", "yuyv422",
+			"-f", "rawvideo",
+			"pipe:1",
 		}
-	case "probenofps":
+		complete = true
+	case "demuxonly":
 		decArgs = []string{
 			"-hide_banner", "-loglevel", "error",
 			"-probesize", "32", "-analyzeduration", "0",
 			"-f", "h264",
 			"-i", "pipe:0",
-		}
-		vf = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2"
-	case "probevsync":
-		decArgs = []string{
-			"-hide_banner", "-loglevel", "error",
-			"-probesize", "32", "-analyzeduration", "0",
-			"-fps_mode", "passthrough",
+			"-c", "copy",
 			"-f", "h264",
-			"-i", "pipe:0",
+			"pipe:1",
 		}
-	case "nobuffer":
-		decArgs = []string{
-			"-hide_banner", "-loglevel", "error",
-			"-fflags", "nobuffer",
-			"-probesize", "32", "-analyzeduration", "0",
-			"-f", "h264",
-			"-i", "pipe:0",
-		}
-	case "burst":
-		decArgs = []string{
-			"-hide_banner", "-loglevel", "error",
-			"-probesize", "32", "-analyzeduration", "0",
-			"-f", "h264",
-			"-i", "pipe:0",
-		}
-	case "dbg":
-		decArgs = []string{
-			"-hide_banner", "-loglevel", "debug",
-			"-probesize", "32", "-analyzeduration", "0",
-			"-f", "h264",
-			"-i", "pipe:0",
-		}
+		complete = true
 	case "ld":
 		decArgs = []string{
 			"-hide_banner", "-loglevel", "error",
@@ -116,13 +132,15 @@ func main() {
 			"-i", "pipe:0",
 		}
 	}
-	decArgs = append(decArgs,
-		"-map", "0:v:0",
-		"-vf", vf,
-		"-c:v", "rawvideo", "-pix_fmt", "yuyv422",
-		"-f", "rawvideo",
-		"pipe:1",
-	)
+	if !complete {
+		decArgs = append(decArgs,
+			"-map", "0:v:0",
+			"-vf", vf,
+			"-c:v", "rawvideo", "-pix_fmt", "yuyv422",
+			"-f", "rawvideo",
+			"pipe:1",
+		)
+	}
 	dec := exec.Command("ffmpeg", decArgs...)
 	decIn, err := dec.StdinPipe()
 	if err != nil {
@@ -172,67 +190,101 @@ func main() {
 
 	start := time.Now()
 	var buf []byte
-	firstNAL := time.Time{}
 	firstWrite := time.Time{}
 	nalCount := 0
-	burstUntil := time.Time{}
-	burst := mode == "burst"
-	flush := func() {
-		if len(buf) > 0 {
-			if _, err := decIn.Write(buf); err != nil {
-				fmt.Printf("dec write err: %v\n", err)
-			}
-			buf = nil
+	writeAll := func() {
+		if len(buf) == 0 {
+			return
 		}
+		if _, err := decIn.Write(buf); err != nil {
+			fmt.Printf("dec write err: %v\n", err)
+		}
+		buf = nil
 	}
 	first := time.Time{}
+
+	shim := mode == "shim" || mode == "shim2"
+	shimPeriod := time.Millisecond * 100
+	if mode == "shim2" {
+		shimPeriod = time.Millisecond * 200
+	}
+	var shimTick *time.Ticker
+	var tickCh <-chan time.Time
+	if shim {
+		shimTick = time.NewTicker(shimPeriod)
+		tickCh = shimTick.C
+	}
+
+feed:
 	for {
+		if shim {
+			select {
+			case <-tickCh:
+				writeAll()
+				continue
+			default:
+			}
+		}
 		nal, err := reader.NextNAL()
 		if err != nil {
 			break
 		}
-		if firstNAL.IsZero() {
-			firstNAL = time.Now()
-			fmt.Printf("mode=%s first producer NAL at %v\n", mode, firstNAL.Sub(start))
-		}
 		nalCount++
-		if nalCount <= 15 {
+		if nalCount <= 8 {
 			fmt.Printf("mode=%s nal#%d type=%d at %v\n", mode, nalCount, nal.Data[0]&0x1f, time.Since(start))
 		}
 		typ := nal.Data[0] & 0x1f
-		if burst {
-			if burstUntil.IsZero() && typ == 5 {
-				burstUntil = time.Now().Add(1200 * time.Millisecond)
-			}
-		}
 		if typ >= 1 && typ <= 5 && len(buf) > 0 {
-			flush()
-			if mode != "fast" && !(burst && time.Now().Before(burstUntil)) {
-				time.Sleep(time.Second / 30)
+			if !shim {
+				writeAll()
+				if mode != "fast" {
+					time.Sleep(time.Second / 30)
+				}
 			}
 		}
 		buf = append(buf, startCode...)
 		buf = append(buf, nal.Data...)
-		if typ == 5 {
+		if typ == 5 && firstWrite.IsZero() {
 			firstWrite = time.Now()
 		}
 
-		select {
-		case n := <-frameCh:
-			if n == 1 {
-				first = time.Now()
-				fmt.Printf("mode=%s first frame after %v (IDR was written at %v)\n", mode, first.Sub(start), firstWrite.Sub(start))
+		if !shim {
+			select {
+			case n := <-frameCh:
+				if n == 1 {
+					first = time.Now()
+					fmt.Printf("mode=%s first frame after %v (IDR at %v)\n", mode, first.Sub(start), firstWrite.Sub(start))
+				}
+				if n == 10 {
+					fmt.Printf("mode=%s frame 10 at %v\n", mode, time.Since(start))
+					break feed
+				}
+			default:
 			}
-			if n == 10 {
-				fmt.Printf("mode=%s frame 10 at %v\n", mode, time.Now().Sub(start))
-				goto done
-			}
-		default:
 		}
 	}
-done:
-	flush()
-	time.Sleep(200 * time.Millisecond)
+	if shim {
+		shimTick.Stop()
+	}
+	writeAll()
+	if shim {
+		// drain remaining frames
+		deadline := time.Now().Add(2 * time.Second)
+		for n := range frameCh {
+			if n == 1 {
+				first = time.Now()
+				fmt.Printf("mode=%s first frame after %v (IDR at %v)\n", mode, first.Sub(start), firstWrite.Sub(start))
+			}
+			if n == 10 {
+				fmt.Printf("mode=%s frame 10 at %v\n", mode, time.Since(start))
+				break
+			}
+			if time.Now().After(deadline) {
+				fmt.Printf("mode=%s timeout waiting for frames\n", mode)
+				break
+			}
+		}
+	}
 	_ = decIn.Close()
 	_ = dec.Process.Kill()
 	_, _ = dec.Process.Wait()
