@@ -16,7 +16,8 @@ import "time"
 type Caption struct {
 	Title  string // header, e.g. "MyCam Camera"
 	Status string // status line, e.g. "No camera connected"
-	URI    string // pairing URI: shown as text and encoded as the QR code
+	URI    string // pairing URI: encoded as the QR code
+	URL    string // human-facing web address to open to pair, e.g. "http://192.168.0.100:30467"
 }
 
 // TestCard renders an idle card into a YUY2 ring frame.
@@ -55,6 +56,12 @@ func (t *TestCard) Fill(buf []byte, c Caption, qr [][]bool, now time.Time) {
 	y += t.height / 24
 	y = drawText(buf, t.stride, margin, y, c.Status, 2, 210, 90, 170)
 	y += t.height / 16
+	if c.URL != "" {
+		// The discoverable site address: a viewer who only sees the camera
+		// feed knows where to open the pairing page, without decoding the QR.
+		y = drawText(buf, t.stride, margin, y, "Open "+c.URL+" on your phone", 2, 235, 220, 90)
+		y += t.height / 16
+	}
 	y = drawText(buf, t.stride, margin, y, "Scan the QR to pair a phone", 2, 200, 120, 160)
 	y += t.height / 16
 	if c.URI != "" {

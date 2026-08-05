@@ -20,7 +20,10 @@ import (
 	"github.com/mycam/mycam/internal/store"
 )
 
-const pairingTTL = 60 * time.Second
+// pairingTTL is the QR refresh interval: a pairing token is minted on demand
+// (standing QR) and rotated with a fresh token every time this window elapses,
+// so both the feed's test card and the dashboard show a renewed QR every 30s.
+const pairingTTL = 30 * time.Second
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
@@ -94,31 +97,48 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// PairingURI returns the current pairing URI (mycam://...) to embed on the
-// idle test card, or "" when no pairing is active. Safe to call from a
-// rendering goroutine; expired pairings are cleared here too.
-func (s *Server) PairingURI() string {
+// activePairing returns the current pairing, creating one the first time it is
+// needed so the idle card always has a scannable QR (a standing "pair me"
+// banner rather than a manual window). When the token's window elapses a fresh
+// token is minted — the QR rotates every pairingTTL so the displayed code is
+// short-lived; it is consumed (single-use) when a phone connects via /ws?token=...
+func (s *Server) activePairing() *Pairing {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	p := s.pairing
-	if p != nil && time.Now().After(p.ExpiresAt) {
-		s.pairing = nil
-		p = nil
+	now := time.Now()
+	if p == nil || now.After(p.ExpiresAt) {
+		t, err := randomToken()
+		if err != nil {
+			return p
+		}
+		p = &Pairing{Token: t, ExpiresAt: now.Add(pairingTTL)}
+		s.pairing = p
 	}
-	s.mu.Unlock()
+	return p
+}
+
+// PairingURI returns the current pairing URI (mycam://...) to embed on the
+// idle test card. A pairing is created on demand, so the QR is always present
+// while the feed is idle rather than only within a manual pairing window.
+func (s *Server) PairingURI() string {
+	p := s.activePairing()
 	if p == nil {
 		return ""
 	}
 	return s.qrData(p.Token)
 }
 
+// PairURL returns the human-facing web origin of this PC companion
+// ("http://<lanIP>:<port>"), the address to open to reach the dashboard and
+// pairing controls. It is shown on the idle card so a viewer of the camera
+// feed knows where to go, without needing to read the deep-link QR.
+func (s *Server) PairURL() string {
+	return fmt.Sprintf("http://%s:%d", s.lanIP, s.port)
+}
+
 func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	p := s.pairing
-	if p != nil && time.Now().After(p.ExpiresAt) {
-		s.pairing = nil
-		p = nil
-	}
-	s.mu.Unlock()
+	p := s.activePairing()
 
 	w.Header().Set("Content-Type", "application/json")
 	if p == nil {
@@ -133,13 +153,7 @@ func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	p := s.pairing
-	if p != nil && time.Now().After(p.ExpiresAt) {
-		s.pairing = nil
-		p = nil
-	}
-	s.mu.Unlock()
+	p := s.activePairing()
 	if p == nil {
 		http.NotFound(w, r)
 		return
@@ -150,6 +164,7 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store") // QR rotates every 30s; never cache
 	w.Write(png)
 }
 
@@ -397,7 +412,7 @@ func AdvertisedIP() (string, error) {
 
 	var physical []net.IP // private IPs on broadcast-capable adapters
 	var private []net.IP  // private IPs on any remaining non-tunnel adapter
-	var anyIP  []net.IP   // every other usable address
+	var anyIP []net.IP    // every other usable address
 
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {

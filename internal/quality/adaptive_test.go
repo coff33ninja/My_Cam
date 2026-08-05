@@ -20,10 +20,11 @@ func sickLoss() Input {
 }
 
 // newTest returns a controller whose default config uses immediate changes
-// (zero cooldown) so sustain counting is the only gate.
+// (zero cooldown and no downgrade lockout) so sustain counting is the only gate.
 func newTest(ladder []Step, ceiling int) *Controller {
 	cfg := DefaultConfig()
 	cfg.Cooldown = 0
+	cfg.DowngradeLockout = 0
 	c, err := NewController(ladder, ceiling, cfg)
 	if err != nil {
 		panic(err)
@@ -285,6 +286,71 @@ func TestCooldownGatesChanges(t *testing.T) {
 	}
 	if c.CurrentIndex() != 2 {
 		t.Fatalf("change after cooldown blocked: CurrentIndex=%d want 2", c.CurrentIndex())
+	}
+}
+
+func TestDowngradeLockoutSuppressesRecovery(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Cooldown = 0
+	cfg.DowngradeLockout = 20 * time.Second
+	t0 := time.Unix(0, 0)
+	c, err := NewController(testLadder, 0, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.now = func() time.Time { return t0 }
+
+	for i := 0; i < 5; i++ {
+		c.Evaluate(sickLoss())
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("loss did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	// Conditions recovered, but the lockout keeps us pinned at the lower step.
+	for i := 0; i < 5; i++ {
+		if d := c.Evaluate(healthy()); d.Action == ActionUpgrade {
+			t.Fatalf("upgraded during lockout on sample %d: %s", i, d.Reason)
+		}
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("lockout not honored: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	// After the lockout window, recovery is allowed again.
+	c.now = func() time.Time { return t0.Add(21 * time.Second) }
+	for i := 0; i < 5; i++ {
+		c.Evaluate(healthy())
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("did not recover after lockout: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestDecodeFPSLagDowngradeAndBlocksRecovery(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.DecodeFPS = 15 // target 30, threshold 0.7*30 = 21
+	for i := 0; i < 5; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("decode fps lag did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	// A sustained lag at 1080p30 too (still 15 < 21) must keep stepping down —
+	// decode lag is a hard pin, not a one-shot blip.
+	for i := 0; i < 5; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 2 {
+		t.Fatalf("decode lag should keep stepping down: CurrentIndex=%d want 2", c.CurrentIndex())
+	}
+	// Once decode sustains the current step, recovery is allowed.
+	rec := healthy()
+	rec.DecodeFPS = 30
+	for i := 0; i < 5; i++ {
+		c.Evaluate(rec)
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("did not recover with healthy decode: CurrentIndex=%d want 1", c.CurrentIndex())
 	}
 }
 

@@ -88,19 +88,24 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
 
     private fun isRotationLocked(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val stateLock = Settings.Secure.getString(
-                contentResolver, "device_state_rotation_lock"
-            )
-            // Colon-delimited "<posture>:<value>:..." pairs. For a handset the
-            // current posture is 0; value 1 = locked, 2 = unlocked, 0 = ignored.
-            if (stateLock != null) {
-                val pairs = stateLock.split(":")
-                if (pairs.size >= 2 && pairs[0] == "0") {
-                    when (pairs[1]) {
-                        "1" -> return true
-                        "2" -> return false
+            try {
+                val stateLock = Settings.Secure.getString(
+                    contentResolver, "device_state_rotation_lock"
+                )
+                // Colon-delimited "<posture>:<value>:..." pairs. For a handset
+                // the current posture is 0; value 1 = locked, 2 = unlocked.
+                if (stateLock != null) {
+                    val pairs = stateLock.split(":")
+                    if (pairs.size >= 2 && pairs[0] == "0") {
+                        when (pairs[1]) {
+                            "1" -> return true
+                            "2" -> return false
+                        }
                     }
                 }
+            } catch (_: SecurityException) {
+                // device_state_rotation_lock is @hide on Android 13+ and only
+                // readable by system apps; fall back to the public setting.
             }
         }
         return try {

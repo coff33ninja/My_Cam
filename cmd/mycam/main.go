@@ -59,15 +59,13 @@ func main() {
 		log.Fatalf("idle feed init: %v", err)
 	}
 	idle.SetCaption(func() receiver.IdleCardCaption {
-		uri := srv.PairingURI()
-		status := "No camera connected - scan the QR to pair"
-		if uri == "" {
-			status = "No camera connected - pair from the dashboard"
-		}
+		// PairingURI auto-arms a standing QR while the feed is idle, so the
+		// card always shows both a scannable QR and the web address to open.
 		return receiver.IdleCardCaption{
 			Title:  "MyCam Camera",
-			Status: status,
-			URI:    uri,
+			Status: "No camera connected",
+			URI:    srv.PairingURI(),
+			URL:    srv.PairURL(),
 		}
 	})
 	idle.Start()

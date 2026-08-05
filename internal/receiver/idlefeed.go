@@ -15,7 +15,8 @@ import (
 type IdleCardCaption struct {
 	Title  string // header, e.g. "MyCam Camera"
 	Status string // status line, e.g. "No camera connected"
-	URI    string // pairing URI: shown as text and encoded as the QR code
+	URI    string // pairing URI: encoded as the QR code
+	URL    string // human-facing web address to open to pair, e.g. "http://192.168.0.100:30467"
 }
 
 // IdleFeed is a secondary ring producer that keeps a YUY2 test card in the
@@ -116,7 +117,7 @@ func (f *IdleFeed) captionFor(now time.Time) (virtualcam.Caption, [][]bool) {
 			f.qrKey = c.URI
 		}
 	}
-	return virtualcam.Caption{Title: c.Title, Status: c.Status, URI: c.URI}, f.qr
+	return virtualcam.Caption{Title: c.Title, Status: c.Status, URI: c.URI, URL: c.URL}, f.qr
 }
 
 // Close stops the standby loop and releases the mapping. The mapping stays

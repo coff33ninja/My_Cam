@@ -69,24 +69,41 @@
 <script>
 let pairTimer = null;
 
-async function startPairing() {
-  const res = await fetch('/api/pair/start', { method: 'POST' });
-  const p = await res.json();
+async function refreshPairing() {
+  const res = await fetch('/api/pair/status');
+  const p = await res.json().catch(() => null);
+  const box = document.getElementById('qrbox');
+  if (!p || !p.qr_data) { box.classList.remove('active'); return; }
   document.getElementById('qr').src = '/qr.png?ts=' + Date.now();
   document.getElementById('pairdata').textContent = p.qr_data;
-  document.getElementById('qrbox').classList.add('active');
-  updateCountdown(p.expires_in);
+  box.classList.add('active');
+  updateCountdown(p.expires_at);
 }
 
-function updateCountdown(seconds) {
-  clearInterval(pairTimer);
-  pairTimer = setInterval(async () => {
-    seconds -= 1;
-    document.getElementById('countdown').textContent =
-      seconds > 0 ? 'Expires in ' + seconds + 's' : 'Expired — restart pairing';
-    if (seconds <= 0) clearInterval(pairTimer);
-  }, 1000);
+async function startPairing() {
+  await fetch('/api/pair/start', { method: 'POST' });
+  await refreshPairing();
 }
+
+function updateCountdown(expiresAt) {
+  clearInterval(pairTimer);
+  const tick = () => {
+    const left = Math.max(0, Math.round(expiresAt - Date.now() / 1000));
+    const el = document.getElementById('countdown');
+    if (left > 0) {
+      el.textContent = 'QR refreshes in ' + left + 's';
+    } else {
+      el.textContent = 'Refreshing QR...';
+      clearInterval(pairTimer);
+      refreshPairing(); // token rotated server-side — pull the new one now
+    }
+  };
+  tick();
+  pairTimer = setInterval(tick, 1000);
+}
+
+refreshPairing();
+setInterval(refreshPairing, 30000); // keep QR + status fresh as the token rotates
 
 function fmtBytes(n) {
   if (n > 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
