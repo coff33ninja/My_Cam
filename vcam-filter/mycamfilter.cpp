@@ -17,6 +17,22 @@
 #include <vfwmsgs.h>      // E_PROP_ID_UNSUPPORTED, VFW_S_NO_MORE_ITEMS
 #include <string.h>
 #include <wchar.h>
+#include <stdio.h>
+
+// Temporary debug log (Phase 2a verification; removed later).
+static void dbglog(const char *fmt, ...) {
+    static CRITICAL_SECTION cs;
+    static bool init = false;
+    if (!init) { InitializeCriticalSection(&cs); init = true; }
+    EnterCriticalSection(&cs);
+    va_list ap; va_start(ap, fmt);
+    char buf[512]; int n = _vsnprintf_s(buf, _countof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    FILE *f = NULL;
+    fopen_s(&f, "C:\\Users\\DRAGOHN\\AppData\\Local\\Temp\\opencode\\filter.log", "a");
+    if (f) { if (n > 0) fwrite(buf, 1, (size_t)n, f); fputc('\n', f); fclose(f); }
+    LeaveCriticalSection(&cs);
+}
 
 // Unix epoch time in milliseconds, the unit the producer writes into
 // header.last_write_ms (internal/virtualcam/vcam.go).
@@ -85,6 +101,7 @@ public:
     }
 
     bool valid() const { return m_view != NULL; }
+    const uint8_t *view() const { return m_view; }
 
     uint32_t width() const     { return valid() ? header()->width : 0; }
     uint32_t height() const    { return valid() ? header()->height : 0; }
@@ -116,12 +133,10 @@ public:
 
 private:
     static inline uint64_t aLoad64(const volatile uint64_t *p) {
-        return static_cast<uint64_t>(InterlockedCompareExchange64(
-            reinterpret_cast<volatile LONG64 *>(const_cast<uint64_t *>(p)), 0, 0));
+        return *p;
     }
     static inline uint32_t aLoad32(const volatile uint32_t *p) {
-        return static_cast<uint32_t>(InterlockedCompareExchange(
-            reinterpret_cast<volatile LONG *>(const_cast<uint32_t *>(p)), 0, 0));
+        return *p;
     }
     const MyCamVcmHeader *header() const { return reinterpret_cast<const MyCamVcmHeader *>(m_view); }
 
@@ -238,6 +253,7 @@ CMyCamStream::CMyCamStream(HRESULT *phr, CMyCamFilter *pFilter)
     int w, h, fps;
     currentGeometry(w, h, fps);
     m_rtFrameLen = 10000000LL / fps;
+    dbglog("CMyCamStream ctor: w=%d h=%d fps=%d ring=%d", w, h, fps, m_ring.valid() ? 1 : 0);
 }
 
 void CMyCamStream::currentGeometry(int &w, int &h, int &fps) const {
@@ -317,25 +333,35 @@ HRESULT CMyCamStream::FillBuffer(IMediaSample *pSample) {
     CheckPointer(pSample, E_POINTER);
     BYTE *pData = NULL;
     HRESULT hr = pSample->GetPointer(&pData);
+    dbglog("FillBuffer: GetPointer hr=%08lx cb=%ld", (unsigned long)hr, (long)pSample->GetSize());
     if (FAILED(hr)) return hr;
     LONG cbData = pSample->GetSize();
 
     maybeOpenRing();
+    dbglog("FillBuffer: after maybeOpenRing valid=%d view=%p", m_ring.valid() ? 1 : 0, (const void *)m_ring.view());
 
     // Watchdog: the producer's heartbeat is system epoch ms; deliver black
     // when the producer has not committed within 2 seconds (vcam_ring.h).
-    const bool producerFresh =
-        m_ring.valid() && m_ring.lastWriteMs() != 0 &&
-        (epochMs() - m_ring.lastWriteMs()) < 2000;
+    bool producerFresh = false;
+    if (m_ring.valid()) {
+        uint64_t lw = m_ring.lastWriteMs();
+        uint64_t now = epochMs();
+        dbglog("FillBuffer: eval lw=%llu now=%llu", (unsigned long long)lw, (unsigned long long)now);
+        producerFresh = lw != 0 && (now - lw) < 2000;
+    }
+    dbglog("FillBuffer: after producerFresh fresh=%d lw=%llu now=%llu", producerFresh ? 1 : 0, (unsigned long long)m_ring.lastWriteMs(), (unsigned long long)epochMs());
 
     int outFps = static_cast<int>(m_ring.fps());
-    if (outFps <= 0) outFps = kDefaultFps;
+    dbglog("FillBuffer: after fps=%d seq=%llu", outFps, (unsigned long long)m_ring.producerSeq());
 
     const uint8_t *src = producerFresh ? m_ring.latest() : NULL;
+    dbglog("FillBuffer: fresh=%d valid=%d lw=%llu now=%llu src=%p", producerFresh ? 1 : 0, m_ring.valid() ? 1 : 0, (unsigned long long)m_ring.lastWriteMs(), (unsigned long long)epochMs(), (const void *)src);
     if (src != NULL) {
         uint32_t fb = m_ring.frameBytes();
         LONG n = static_cast<LONG>(fb < static_cast<uint32_t>(cbData) ? fb : static_cast<uint32_t>(cbData));
+        dbglog("FillBuffer: memcpy src=%p dst=%p n=%ld", (const void *)src, (const void *)pData, (long)n);
         memcpy(pData, src, static_cast<size_t>(n));
+        dbglog("FillBuffer: memcpy done");
         pSample->SetActualDataLength(n);
         if (n < cbData) {
             // Allocator gave us more room than one frame: pad with black.
@@ -367,6 +393,7 @@ HRESULT CMyCamStream::FillBuffer(IMediaSample *pSample) {
     pSample->SetMediaTime(&rtStart, &rtStop);
     pSample->SetSyncPoint(TRUE);
     m_rtSample = rtStop;
+    dbglog("FillBuffer: delivered n=%ld seq=%llu fresh=%d", (long)(producerFresh ? m_ring.frameBytes() : cbData), (unsigned long long)m_ring.producerSeq(), producerFresh ? 1 : 0);
 
     return S_OK;
 }
