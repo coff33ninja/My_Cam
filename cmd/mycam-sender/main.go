@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/mycam/mycam/internal/control"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/pion/webrtc/v4/pkg/media/h264reader"
@@ -96,6 +97,75 @@ func main() {
 	if _, err := pc.AddTrack(track); err != nil {
 		log.Fatalf("add track: %v", err)
 	}
+
+	// Control data channel: carries JSON control messages (SPEC §5).
+	dc, err := pc.CreateDataChannel("control", nil)
+	if err != nil {
+		log.Fatalf("data channel: %v", err)
+	}
+	dc.OnOpen(func() {
+		log.Printf("control: channel open, sending capability report")
+		report := &control.CapabilityReport{
+			Device: control.Device{
+				Manufacturer: "Go",
+				Model:        "mycam-sender",
+				Android:      "0",
+				Fingerprint:  "go/mycam-sender/testsrc2",
+			},
+			Cameras: []control.Camera{{
+				ID:            "0",
+				Facing:        "rear",
+				Sizes:         [][3]int{{*width, *height, *fps}},
+				Encoders:      []string{"h264"},
+				HardwareLevel: "full",
+				Capabilities:  []string{"flash"},
+				Quirks:        []string{"test pattern only"},
+			}},
+		}
+		msg := control.Msg{Type: control.TypeCapabilityReport, Report: report, TS: time.Now().UnixMilli()}
+		data, err := json.Marshal(msg)
+		if err != nil {
+			log.Printf("report marshal: %v", err)
+			return
+		}
+		if err := dc.SendText(string(data)); err != nil {
+			log.Printf("report send: %v", err)
+		}
+	})
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		var m control.Msg
+		if err := json.Unmarshal(msg.Data, &m); err != nil {
+			return
+		}
+		switch m.Type {
+		case control.TypePing:
+			_ = dc.SendText(mustJSON(control.Msg{Type: control.TypePong, TS: time.Now().UnixMilli()}))
+		case control.TypePong:
+			// keepalive round-trip, nothing to do
+		case control.TypeSetTorch:
+			var p control.SetTorch
+			_ = m.ParamsTo(&p)
+			log.Printf("control: set_torch on=%v", p.On)
+		case control.TypeSetSource:
+			var p control.SetSource
+			_ = m.ParamsTo(&p)
+			log.Printf("control: set_source source=%q", p.Source)
+		case control.TypeSetQuality:
+			var p control.SetQuality
+			_ = m.ParamsTo(&p)
+			log.Printf("control: set_quality %dx%d@%d bitrate=%d", p.Width, p.Height, p.FPS, p.Bitrate)
+		case control.TypeSetZoom:
+			var p control.SetZoom
+			_ = m.ParamsTo(&p)
+			log.Printf("control: set_zoom x%.2f", p.Zoom)
+		case control.TypeSetAudio:
+			var p control.SetAudio
+			_ = m.ParamsTo(&p)
+			log.Printf("control: set_audio on=%v", p.On)
+		default:
+			log.Printf("control: unsupported message %q", m.Type)
+		}
+	})
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
@@ -210,4 +280,12 @@ func main() {
 	}
 	flush()
 	<-remoteReady
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }

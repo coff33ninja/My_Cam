@@ -1,0 +1,97 @@
+package receiver
+
+import (
+	"encoding/json"
+	"log"
+	"sync"
+
+	"github.com/mycam/mycam/internal/control"
+	"github.com/pion/webrtc/v4"
+)
+
+// ControlChannel is the phone's RTCDataChannel ("control"). All frames are
+// JSON per docs/SPEC.md §5.
+type ControlChannel struct {
+	mu        sync.Mutex
+	dc        *webrtc.DataChannel
+	open      bool
+	onCommand func(*control.Msg)      // PC -> phone commands set by the server
+	onReport  func(*control.CapabilityReport) // phone -> PC capability hook
+}
+
+// newControlChannel wraps the data channel and routes inbound phone->PC
+// messages. It also answers ping and records capability reports.
+func newControlChannel(dc *webrtc.DataChannel, onReport func(*control.CapabilityReport)) *ControlChannel {
+	c := &ControlChannel{dc: dc, onReport: onReport}
+	dc.OnOpen(func() {
+		c.mu.Lock()
+		c.open = true
+		c.mu.Unlock()
+		log.Printf("control: channel open")
+	})
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		m, err := control.Parse(msg.Data)
+		if err != nil {
+			log.Printf("control: %v", err)
+			return
+		}
+		switch m.Type {
+		case control.TypePing:
+			c.Send(control.Msg{Type: control.TypePong, TS: m.Timestamp()})
+		case control.TypeCapabilityReport:
+			if m.Report == nil {
+				return
+			}
+			if c.onReport != nil {
+				c.onReport(m.Report)
+			}
+			log.Printf("control: capability_report from %s %s (cameras=%d)",
+				m.Report.Device.Manufacturer, m.Report.Device.Model, len(m.Report.Cameras))
+		case control.TypeTelemetry:
+			if m.Telemetry == nil {
+				return
+			}
+			log.Printf("control: telemetry battery=%d%% rssi=%d",
+				m.Telemetry.Battery, m.Telemetry.WiFiRSSI)
+		default:
+			// Future phone->PC messages (stream_event, probe_result, ...)
+			// land here; the server can route them to a store.
+		}
+	})
+	return c
+}
+
+// Send writes one message frame to the phone.
+func (c *ControlChannel) Send(m control.Msg) error {
+	data, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	open := c.open
+	c.mu.Unlock()
+	if !open {
+		return nil // channel not up yet; drop
+	}
+	return c.dc.SendText(string(data))
+}
+
+// Open reports whether the data channel is open.
+func (c *ControlChannel) Open() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.open
+}
+
+// SetCommandHandler installs the handler for PC->phone commands. Called by
+// the server so the dashboard can drive the phone.
+func (c *ControlChannel) SetCommandHandler(h func(*control.Msg)) {
+	c.mu.Lock()
+	c.onCommand = h
+	c.mu.Unlock()
+}
+
+// Command sends a set_* command to the phone.
+func (c *ControlChannel) Command(m control.Msg) error {
+	return c.Send(m)
+}

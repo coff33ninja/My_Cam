@@ -4,10 +4,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"sync"
 	"sync/atomic"
 
+	"github.com/mycam/mycam/internal/control"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
@@ -45,6 +47,15 @@ type Session struct {
 	closed        bool
 
 	decoder *H264Decoder
+
+	control *ControlChannel
+
+	// Report holds the latest phone capability report, guarded by mu.
+	report *control.CapabilityReport
+
+	// OnReport is called with each new capability report; the server uses it
+	// to persist profiles.
+	onReport func(*control.CapabilityReport)
 
 	Stats Stats
 }
@@ -103,6 +114,28 @@ func newSession(id string, m *Manager) (*Session, error) {
 		}
 	})
 
+	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if dc.Label() != "control" {
+			log.Printf("session %s: ignoring datachannel %q", s.ID, dc.Label())
+			return
+		}
+		s.mu.Lock()
+		s.control = newControlChannel(dc, func(r *control.CapabilityReport) {
+			s.mu.Lock()
+			s.report = r
+			hook := s.onReport
+			s.mu.Unlock()
+			if hook != nil {
+				hook(r)
+			}
+		})
+		ch := s.control
+		s.mu.Unlock()
+		ch.SetCommandHandler(func(m *control.Msg) {
+			// Future server-side command routing hooks here.
+		})
+	})
+
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
 			return
@@ -127,6 +160,38 @@ func (s *Session) SetSendFunc(f func([]byte) error) {
 // Frames returns the decoded-frame store for this session.
 func (s *Session) Frames() *FrameStore {
 	return s.frames
+}
+
+// Control returns the control data channel, or nil until the phone opens it.
+func (s *Session) Control() *ControlChannel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.control
+}
+
+// SetReportHook installs the callback fired on each incoming capability
+// report, used by the server to persist device profiles.
+func (s *Session) SetReportHook(h func(*control.CapabilityReport)) {
+	s.mu.Lock()
+	s.onReport = h
+	s.mu.Unlock()
+}
+
+// Report returns the latest capability report, or nil.
+func (s *Session) Report() *control.CapabilityReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.report
+}
+
+// SendCommand sends a PC->phone command over the control channel. Returns an
+// error if no control channel is open yet.
+func (s *Session) SendCommand(m control.Msg) error {
+	ch := s.Control()
+	if ch == nil {
+		return fmt.Errorf("session %s: control channel not open", s.ID)
+	}
+	return ch.Command(m)
 }
 
 // HandleOffer accepts the remote SDP offer and returns the local answer.

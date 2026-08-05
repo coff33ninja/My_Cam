@@ -234,7 +234,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 - [ ] Latency on a healthy Wi-Fi LAN is typically under 200 ms
 - [ ] Front/rear switch, torch, and quality preset changes work via the control channel while streaming
 - [ ] Disconnect (app killed, Wi-Fi off) and reconnect behaves correctly
-- [ ] Capability report is exchanged and the device profile is persisted to SQLite
+- [x] Capability report is exchanged and the device profile is persisted to SQLite
 
 ### Phase 2 — Virtual camera & audio
 - [ ] "Phone Camera" appears as a selectable camera in Discord/OBS/Teams without OBS running

@@ -31,6 +31,10 @@
   .source img { width: 100%; max-width: 640px; border-radius: 6px; background: #000; }
   .stats { font-size: 12px; color: #8a94a0; margin-bottom: 8px; font-family: monospace; }
   .live { color: #4ade80; }
+  .ctrl { margin: 8px 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .ctrl button { padding: 5px 10px; font-size: 12px; background: #1f2937; border: 1px solid #2a323c; }
+  .ctrl button:hover { background: #374151; }
+  .cap { font-size: 12px; color: #8a94a0; font-family: monospace; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -98,17 +102,51 @@ async function refreshSources() {
     div.innerHTML =
       '<div class="stats">' +
       '<span class="' + (live ? 'live' : '') + '">' + s.state + '</span>' +
+      (s.device ? ' | ' + s.device : '') +
+      (s.control_open ? ' | <span class="live">control</span>' : ' | control offline') +
       ' | codec ' + s.codec +
       ' | ' + s.packets + ' pkts' +
       ' | ' + fmtBytes(s.bytes) +
       ' | ' + s.frames + ' frames' +
+      '</div>' +
+      '<div class="ctrl">' +
+      '<button onclick="sendCmd(\'' + s.id + '\', set_torch_on)">Torch on</button>' +
+      '<button onclick="sendCmd(\'' + s.id + '\', set_torch_off)">Torch off</button>' +
+      '<button onclick="sendCmd(\'' + s.id + '\', set_source_rear)">Rear</button>' +
+      '<button onclick="sendCmd(\'' + s.id + '\', set_source_front)">Front</button>' +
+      '<button onclick="sendCmd(\'' + s.id + '\', set_quality_720p)">720p</button>' +
+      '<button onclick="sendCmd(\'' + s.id + '\', set_quality_1080p)">1080p</button>' +
       '</div>';
     const img = document.createElement('img');
     img.src = '/preview/' + s.id + '/stream.mjpeg';
     img.alt = 'live preview';
     div.appendChild(img);
+    if (s.capability) {
+      const cap = document.createElement('div');
+      cap.className = 'cap';
+      const cams = (s.capability.cameras || []).map(c =>
+        c.facing + ' [' + c.encoders.join('/') + '] ' + (c.sizes || []).length + ' sizes'
+      ).join('; ');
+      cap.textContent = 'capability: ' + (cams || 'none');
+      div.appendChild(cap);
+    }
     box.appendChild(div);
   }
+}
+
+const set_torch_on   = { type: 'set_torch',  params: { on: true } };
+const set_torch_off  = { type: 'set_torch',  params: { on: false } };
+const set_source_rear  = { type: 'set_source', params: { source: 'rear' } };
+const set_source_front = { type: 'set_source', params: { source: 'front' } };
+const set_quality_720p = { type: 'set_quality', params: { width: 1280, height: 720, fps: 30, bitrate: 3000000 } };
+const set_quality_1080p = { type: 'set_quality', params: { width: 1920, height: 1080, fps: 30, bitrate: 5000000 } };
+
+async function sendCmd(id, cmd) {
+  await fetch('/api/sources/' + id + '/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(cmd),
+  });
 }
 
 refreshSources();

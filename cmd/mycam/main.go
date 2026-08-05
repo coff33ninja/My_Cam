@@ -9,11 +9,13 @@ import (
 
 	"github.com/mycam/mycam/internal/receiver"
 	"github.com/mycam/mycam/internal/signaling"
+	"github.com/mycam/mycam/internal/store"
 )
 
 func main() {
 	host := flag.String("host", "", "LAN IP advertised in the pairing QR (auto-detected if empty)")
 	port := flag.Int("port", 0, "HTTP port (0 = auto-assigned)")
+	dbPath := flag.String("db", "mycam.db", "SQLite profile store path")
 	flag.Parse()
 
 	if *host == "" {
@@ -29,13 +31,19 @@ func main() {
 		log.Fatalf("receiver init: %v", err)
 	}
 
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		log.Fatalf("store init: %v", err)
+	}
+	defer st.Close()
+
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
 		log.Fatalf("listen: %v", err)
 	}
 	port = &ln.Addr().(*net.TCPAddr).Port
 
-	srv := signaling.New(manager, *host, *port)
+	srv := signaling.New(manager, st, *host, *port)
 	log.Printf("My_Cam PC companion listening on %s:%d (advertised as %s)", *host, *port, *host)
 	if err := http.Serve(ln, srv.Handler()); err != nil {
 		log.Fatal(err)

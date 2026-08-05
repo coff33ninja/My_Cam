@@ -4,3 +4,4 @@ bin/
 server.pid
 server.out
 server.err
+data/

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/mycam/mycam/internal/control"
 	"github.com/mycam/mycam/internal/receiver"
+	"github.com/mycam/mycam/internal/store"
 )
 
 const pairingTTL = 60 * time.Second
@@ -29,9 +31,10 @@ type Pairing struct {
 }
 
 // Server wires the receiver manager to an HTTP/WebSocket surface: pairing,
-// signaling relay, source status, and live MJPEG preview.
+// signaling relay, source status, control commands, and live MJPEG preview.
 type Server struct {
 	manager *receiver.Manager
+	store   *store.Store
 	lanIP   string
 	port    int
 
@@ -39,8 +42,8 @@ type Server struct {
 	pairing *Pairing
 }
 
-func New(manager *receiver.Manager, lanIP string, port int) *Server {
-	return &Server{manager: manager, lanIP: lanIP, port: port}
+func New(manager *receiver.Manager, st *store.Store, lanIP string, port int) *Server {
+	return &Server{manager: manager, store: st, lanIP: lanIP, port: port}
 }
 
 // Handler builds the HTTP route table.
@@ -52,6 +55,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/qr.png", s.handleQR)
 	mux.HandleFunc("/ws", s.handleWS)
 	mux.HandleFunc("/api/sources", s.handleSources)
+	mux.HandleFunc("/api/sources/", s.handleSourceControl)
 	mux.HandleFunc("/preview/", s.handlePreview)
 	return mux
 }
@@ -144,6 +148,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 		return
 	}
+	if s.store != nil {
+		sess.SetReportHook(func(r *control.CapabilityReport) {
+			if err := s.store.UpsertProfile(r); err != nil {
+				log.Printf("ws: persist profile: %v", err)
+			}
+		})
+	}
 	sess.SetSendFunc(func(data []byte) error {
 		return conn.WriteMessage(websocket.TextMessage, data)
 	})
@@ -184,17 +195,21 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 	type sourceInfo struct {
-		ID      string `json:"id"`
-		State   string `json:"state"`
-		Codec   string `json:"codec"`
-		Bytes   int64  `json:"bytes"`
-		Packets int64  `json:"packets"`
-		Nalus   int64  `json:"nalus"`
-		Frames  int64  `json:"frames"`
+		ID          string                  `json:"id"`
+		State       string                  `json:"state"`
+		Codec       string                  `json:"codec"`
+		Bytes       int64                   `json:"bytes"`
+		Packets     int64                   `json:"packets"`
+		Nalus       int64                   `json:"nalus"`
+		Frames      int64                   `json:"frames"`
+		ControlOpen bool                    `json:"control_open"`
+		Device      string                  `json:"device,omitempty"`
+		Capability  *control.CapabilityReport `json:"capability,omitempty"`
 	}
 	list := make([]sourceInfo, 0)
 	for _, sess := range s.manager.List() {
-		list = append(list, sourceInfo{
+		ch := sess.Control()
+		info := sourceInfo{
 			ID:      sess.ID,
 			State:   sess.Stats.State,
 			Codec:   sess.Stats.Codec,
@@ -202,10 +217,51 @@ func (s *Server) handleSources(w http.ResponseWriter, r *http.Request) {
 			Packets: sess.Stats.RxPackets.Load(),
 			Nalus:   sess.Stats.Nalus.Load(),
 			Frames:  sess.Frames().Frames(),
-		})
+		}
+		if ch != nil {
+			info.ControlOpen = ch.Open()
+		}
+		if rep := sess.Report(); rep != nil {
+			info.Device = rep.Device.Manufacturer + " " + rep.Device.Model
+			info.Capability = rep
+		}
+		list = append(list, info)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(list)
+}
+
+// handleSourceControl forwards a control command to a session's phone over
+// the RTCDataChannel. POST /api/sources/{id}/control with a JSON body:
+//
+//	{"type":"set_torch","params":{"on":true}}
+//	{"type":"set_source","params":{"source":"rear"}}
+//	{"type":"set_quality","params":{"width":1920,"height":1080,"fps":30,"bitrate":4000000}}
+//	{"type":"set_zoom","params":{"zoom":2}}
+//	{"type":"set_audio","params":{"on":true}}
+func (s *Server) handleSourceControl(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/sources/")
+	id = strings.TrimSuffix(id, "/control")
+	sess := s.manager.Get(id)
+	if sess == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	var req control.Msg
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := sess.SendCommand(req); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"sent": true, "type": req.Type})
 }
 
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
