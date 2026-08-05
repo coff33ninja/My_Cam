@@ -5,4 +5,3 @@ server.pid
 server.out
 server.err
 data/
-tmp/
