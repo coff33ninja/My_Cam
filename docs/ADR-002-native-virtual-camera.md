@@ -64,7 +64,8 @@ SPEC Phase 2 acceptance criterion (Discord/OBS/Teams).
 Already resolved by the ring transport: `internal/receiver/vcamout.go`
 produces YUY2 frames into the `MyCamVcam` named file mapping (§5 contract in
 `internal/virtualcam/vcam_ring.h`), and both native backends consume it. No
-ffmpeg/MF sink required.
+ffmpeg/MF sink required. Ring consumers must open the mapping read-write for
+the atomic-load protocol (ADR-004).
 
 ## Cross-references
 

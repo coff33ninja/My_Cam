@@ -228,6 +228,8 @@ Virtual camera research tracks (resolved at Phase 2 start, see ADR-002):
    app enumerate Media Foundation. Both backends are required.
 3. **Feed path — resolved:** both backends consume the existing `MyCamVcam`
    ring produced by `internal/receiver/vcamout.go`. No ffmpeg/MF sink needed.
+   Consumers must open the mapping read-write for the atomic-load protocol
+   (ADR-004).
 
 Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. The identical composite feeds the preview fallback, so one code path covers both.
 
@@ -282,7 +284,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 - [ ] "Phone Camera" appears as a selectable camera in Discord/OBS/Teams without OBS running
   - [ ] DirectShow backend (`vcam-filter/`): appears in OBS win-dshow and Discord
   - [ ] Media Foundation backend (`MFCreateVirtualCamera`): appears in Teams
-  - [ ] Filter/transform consumes the live `MyCamVcam` ring and shows the decoded feed
+  - [x] Filter consumes the live `MyCamVcam` ring and delivers the decoded feed (verified in-process via `scripts/verify-vcam.ps1`; real-app appearance under the parent bullet)
 - [ ] Mic audio streams; toggle works
 - [ ] PC webcam is enumerable as its own source; "Phone Camera" and "PC Camera" coexist
 
@@ -314,6 +316,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 2. **Virtual camera v1:** native Media Foundation / DirectShow, no OBS dependency. (ADR-002)
 3. **Composite backend:** ffmpeg `filter_complex` → virtual camera / preview.
 4. **High-res sources, downscaled output:** no input ceiling — the receiver accepts 1080p/2K/4K and IP-camera feeds and downscales to the session's output target; degradation is feedback-driven and downward on the source only. (ADR-003)
+5. **Ring consumer access:** native backends open the `MyCamVcam` mapping read-write so the interlocked load protocol can run; LOCK CMPXCHG faults on read-only views. (ADR-004)
 
 ### To confirm at implementation
 

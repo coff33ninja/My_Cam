@@ -25,6 +25,11 @@
 //
 // The two YUY2 bytes of a black pixel are 0x00 0x80 0x00 0x80; consumers use
 // that to synthesize black frames when the producer stalls (watchdog).
+//
+// Consumer access rights: a consumer that mirrors the commit protocol with
+// InterlockedCompareExchange-style atomic loads MUST open and map the ring
+// with read+write access. LOCK CMPXCHG faults on a read-only page even though
+// the consumer only reads (see docs/ADR-004).
 
 #include <stdint.h>
 #include <stddef.h>
