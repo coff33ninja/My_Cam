@@ -25,6 +25,7 @@ type yuy2Sink struct {
 	once       sync.Once
 	wg         sync.WaitGroup
 	fwdOK      atomic.Bool
+	nFrames    atomic.Int64
 	firstLog   sync.Once
 	start      time.Time
 }
@@ -82,6 +83,10 @@ func (s *yuy2Sink) publish(frame []byte) {
 	s.firstLog.Do(func() {
 		log.Printf("vcam: first decoded frame published to ring at %v", time.Since(s.start).Round(time.Millisecond))
 	})
+	n := s.nFrames.Add(1)
+	if n%300 == 0 {
+		log.Printf("vcam: ring frames=%d at %v", n, time.Since(s.start).Round(time.Millisecond))
+	}
 	if s.w != nil {
 		if err := s.w.Write(frame); err != nil {
 			log.Printf("vcam: ring write: %v", err)

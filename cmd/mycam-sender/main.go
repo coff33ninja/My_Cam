@@ -291,7 +291,13 @@ func main() {
 			break
 		}
 		typ := nal.Data[0] & 0x1f
-		if typ >= 1 && typ <= 5 && len(buf) > 0 {
+		// A new frame begins at the first slice of a frame, which has
+		// first_mb_in_slice == 0 (the leading "1" bit of the ue(0) code, i.e.
+		// bit 7 of the first slice-header byte). Flush the accumulated frame
+		// and pace one WriteSample per frame — never per slice, which would
+		// pace ~2.7 fps for 11-slice frames.
+		frameStart := typ >= 1 && typ <= 5 && len(nal.Data) > 1 && nal.Data[1]&0x80 != 0
+		if frameStart && len(buf) > 0 {
 			flush()
 			time.Sleep(frameDur)
 		}
