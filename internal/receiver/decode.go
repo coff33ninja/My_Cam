@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"sync"
@@ -58,11 +59,13 @@ type H264Decoder struct {
 	// bursty writes (pacedtest: first frame 162ms vs 18.6s unshimmed).
 	feed    chan []byte
 	feedErr chan error
+
+	createdAt time.Time
 }
 
 const (
-	feedShimPeriod  = 100 * time.Millisecond
-	feedShimMaxBuf  = 256 * 1024
+	feedShimPeriod = 100 * time.Millisecond
+	feedShimMaxBuf = 256 * 1024
 )
 
 // newH264Decoder spawns the decoder + MJPEG encoder pair. The ring writer vw
@@ -134,7 +137,9 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 		stop:      make(chan struct{}),
 		feed:      make(chan []byte, 1024),
 		feedErr:   make(chan error, 1),
+		createdAt: time.Now(),
 	}
+	log.Printf("vcam: decoder started at %v", d.createdAt.Format("15:04:05.000"))
 	d.sink = newYuy2Sink(w*h*2, vw, encIn)
 	d.sink.Start(decOut)
 	d.wg.Add(2)
@@ -163,9 +168,14 @@ func (d *H264Decoder) feedLoop() {
 	buf := make([]byte, 0, feedShimMaxBuf)
 	tick := time.NewTicker(feedShimPeriod)
 	defer tick.Stop()
+	firstFlush := true
 	flush := func() {
 		if len(buf) == 0 {
 			return
+		}
+		if firstFlush {
+			firstFlush = false
+			log.Printf("vcam: feed shim first flush at %v (%d bytes)", time.Since(d.createdAt).Round(time.Millisecond), len(buf))
 		}
 		for len(buf) > 0 {
 			n, err := d.stdin.Write(buf)
