@@ -1,0 +1,170 @@
+package virtualcam
+
+import (
+	"bytes"
+	"fmt"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+// layoutParityTest pins the Go struct layout to the canonical header in
+// vcam_ring.h. If the header changes, update ring.go AND these expectations.
+func TestLayoutParity(t *testing.T) {
+	checks := []struct {
+		name string
+		got  uintptr
+		want uintptr
+	}{
+		{"header.sizeof", unsafe.Sizeof(header{}), uintptr(headerSize)},
+		{"header.magic", unsafe.Offsetof(header{}.magic), 0},
+		{"header.version", unsafe.Offsetof(header{}.version), 8},
+		{"header.width", unsafe.Offsetof(header{}.width), 12},
+		{"header.height", unsafe.Offsetof(header{}.height), 16},
+		{"header.fps", unsafe.Offsetof(header{}.fps), 20},
+		{"header.stride", unsafe.Offsetof(header{}.stride), 24},
+		{"header.frameBytes", unsafe.Offsetof(header{}.frameBytes), 28},
+		{"header.slotCount", unsafe.Offsetof(header{}.slotCount), 32},
+		{"header.fourcc", unsafe.Offsetof(header{}.fourcc), 36},
+		{"header.producerSeq", unsafe.Offsetof(header{}.producerSeq), 40},
+		{"header.lastWriteMs", unsafe.Offsetof(header{}.lastWriteMs), 48},
+		{"slot.sizeof", unsafe.Sizeof(slot{}), uintptr(slotStride)},
+		{"slot.seq", unsafe.Offsetof(slot{}.seq), 0},
+		{"slot.ready", unsafe.Offsetof(slot{}.ready), 8},
+		{"slot.pad", unsafe.Offsetof(slot{}.pad), 12},
+		{"frameBase", uintptr(frameBase), 304},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, c.got, c.want)
+		}
+	}
+}
+
+// TestRoundTrip writes frames from a producer and reads the newest committed
+// frame from an independent consumer mapping (the DirectShow filter path).
+func TestRoundTrip(t *testing.T) {
+	name := "MyCamVcam_test"
+	cfg := Config{Width: 1280, Height: 720, FPS: 30}
+
+	w, err := New(name, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	// A stale mapping from a previous failed run is reused and re-initialized.
+	if w.FrameBytes() != 1280*720*2 {
+		t.Fatalf("FrameBytes = %d, want %d", w.FrameBytes(), 1280*720*2)
+	}
+
+	r, err := Open(name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer r.Close()
+
+	if _, err := r.Latest(); err != ErrNoFrame {
+		t.Fatalf("Latest before any write: got %v, want ErrNoFrame", err)
+	}
+
+	// Write frames, verify the consumer sees the newest one each time.
+	prev := []byte{}
+	for n := 1; n <= 10; n++ {
+		frame := make([]byte, w.FrameBytes())
+		for i := range frame {
+			frame[i] = byte(n)
+		}
+		if err := w.Write(frame); err != nil {
+			t.Fatalf("Write %d: %v", n, err)
+		}
+		got, err := r.Latest()
+		if err != nil {
+			t.Fatalf("Latest %d: %v", n, err)
+		}
+		if got.Seq != uint64(n) {
+			t.Fatalf("Latest %d: seq = %d, want %d", n, got.Seq, n)
+		}
+		if got.Width != 1280 || got.Height != 720 || got.Stride != 2560 || got.Format != FormatYUY2 {
+			t.Fatalf("Latest %d: geometry = %dx%d stride %d fourcc %#x", n, got.Width, got.Height, got.Stride, got.Format)
+		}
+		if !bytes.Equal(got.Data, frame) {
+			t.Fatalf("Latest %d: frame payload mismatch", n)
+		}
+		if bytes.Equal(got.Data, prev) {
+			t.Fatalf("Latest %d: consumer returned a stale frame", n)
+		}
+		prev = got.Data
+	}
+
+	if age := r.HeartbeatAgeMs(); age < 0 {
+		t.Fatalf("HeartbeatAgeMs = %d, want >= 0", age)
+	}
+}
+
+// TestWrapAround exercises slot reuse past the ring depth, the classic
+// producer-beats-consumer case.
+func TestWrapAround(t *testing.T) {
+	name := fmt.Sprintf("MyCamVcam_wrap_%d", time.Now().UnixNano())
+	w, err := New(name, Config{Width: 64, Height: 48, FPS: 15})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	r, err := Open(name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer r.Close()
+
+	for n := 1; n <= 20; n++ {
+		frame := bytes.Repeat([]byte{byte(n)}, w.FrameBytes())
+		if err := w.Write(frame); err != nil {
+			t.Fatalf("Write %d: %v", n, err)
+		}
+	}
+	got, err := r.Latest()
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if got.Seq != 20 {
+		t.Fatalf("seq = %d, want 20", got.Seq)
+	}
+	if !bytes.Equal(got.Data, bytes.Repeat([]byte{20}, w.FrameBytes())) {
+		t.Fatalf("payload mismatch after wrap-around")
+	}
+}
+
+func TestWriterFrameSizeError(t *testing.T) {
+	w, err := New("MyCamVcam_test_small", Config{Width: 1280, Height: 720})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	if err := w.Write(make([]byte, 16)); err != ErrTooSmall {
+		t.Fatalf("Write(16 bytes): got %v, want ErrTooSmall", err)
+	}
+}
+
+func TestOpenMissing(t *testing.T) {
+	if _, err := Open("MyCamVcam_does_not_exist"); err == nil {
+		t.Fatalf("Open on a missing mapping should fail")
+	}
+}
+
+func TestOpenValidatesHeader(t *testing.T) {
+	// A mapping created by New always has a valid header, so this checks the
+	// happy path is reachable via the same code that validates it.
+	name := fmt.Sprintf("MyCamVcam_ok_%d", time.Now().UnixNano())
+	w, err := New(name, Config{Width: 320, Height: 240})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+	r, err := Open(name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	r.Close()
+}

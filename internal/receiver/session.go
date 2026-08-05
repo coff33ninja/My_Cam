@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/mycam/mycam/internal/control"
+	"github.com/mycam/mycam/internal/virtualcam"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
@@ -48,6 +49,10 @@ type Session struct {
 
 	decoder *H264Decoder
 
+	// vcam is the virtual camera ring producer for this session's decoded
+	// feed, or nil when shared memory could not be created.
+	vcam *virtualcam.Writer
+
 	control *ControlChannel
 
 	// Report holds the latest phone capability report, guarded by mu.
@@ -65,12 +70,17 @@ func newSession(id string, m *Manager) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	vcam, err := virtualcam.New("", virtualcam.Config{Width: 1280, Height: 720, FPS: 30})
+	if err != nil {
+		log.Printf("session %s: virtual camera disabled: %v", id, err)
+	}
 	s := &Session{
-		ID:     id,
+		ID:      id,
 		manager: m,
-		pc:     pc,
-		frames: NewFrameStore(),
-		dep:    &codecs.H264Packet{},
+		pc:      pc,
+		frames:  NewFrameStore(),
+		dep:     &codecs.H264Packet{},
+		vcam:    vcam,
 	}
 
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
@@ -86,7 +96,7 @@ func newSession(id string, m *Manager) (*Session, error) {
 			log.Printf("session %s: unsupported codec %s", s.ID, track.Codec().MimeType)
 			return
 		}
-		dec, err := newH264Decoder(s.frames)
+		dec, err := newH264Decoder(s.frames, s.vcam)
 		if err != nil {
 			log.Printf("session %s: decoder start: %v", s.ID, err)
 			return
@@ -253,6 +263,9 @@ func (s *Session) Close() {
 
 	if dec != nil {
 		dec.Close()
+	}
+	if s.vcam != nil {
+		_ = s.vcam.Close()
 	}
 	_ = s.pc.Close()
 	s.manager.Remove(s.ID)

@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"sync"
+
+	"github.com/mycam/mycam/internal/virtualcam"
 )
 
 // H264Decoder decodes an Annex-B H.264 byte stream to MJPEG using ffmpeg as
-// a subprocess, and publishes each decoded JPEG frame to a FrameStore.
+// a subprocess, and publishes each decoded JPEG frame to a FrameStore. When a
+// vcam writer is attached, the same ffmpeg process also emits raw YUY2 frames
+// through a named pipe into the virtual camera ring buffer.
 //
 // This is the Phase 1 decode path. A native decoder (Media Foundation /
 // DirectShow) replaces it in a later phase without touching the FrameStore
@@ -20,23 +25,43 @@ type H264Decoder struct {
 	stdin io.WriteCloser
 
 	frames *FrameStore
+	vcam   *vcamOut
 	stop   chan struct{}
 	once   sync.Once
 }
 
-// newH264Decoder spawns ffmpeg in mjpeg-output mode.
-func newH264Decoder(frames *FrameStore) (*H264Decoder, error) {
-	cmd := exec.Command("ffmpeg",
+// newH264Decoder spawns ffmpeg in mjpeg-output mode, plus a raw YUY2 output
+// into the virtual camera when vw is non-nil.
+func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, error) {
+	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 		"-f", "h264",
 		"-i", "pipe:0",
-		"-c:v", "mjpeg",
+		"-map", "0:v:0", "-c:v", "mjpeg",
 		"-q:v", "4",
 		"-f", "mjpeg",
 		"pipe:1",
-	)
+	}
+	var vc *vcamOut
+	if vw != nil {
+		out, err := newVcamOut(vw)
+		if err != nil {
+			// YUY2 output is optional; the MJPEG preview keeps working.
+			log.Printf("vcam: named pipe unavailable: %v", err)
+		} else {
+			vc = out
+			args = append(args,
+				"-map", "0:v:0",
+				"-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30",
+				"-c:v", "rawvideo", "-pix_fmt", "yuyv422",
+				"-f", "rawvideo",
+				`\\.\pipe\`+virtualcam.DefaultName,
+			)
+		}
+	}
+	cmd := exec.Command("ffmpeg", args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -47,9 +72,12 @@ func newH264Decoder(frames *FrameStore) (*H264Decoder, error) {
 	}
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
+		if vc != nil {
+			vc.Close()
+		}
 		return nil, err
 	}
-	d := &H264Decoder{proc: cmd, stdin: stdin, frames: frames, stop: make(chan struct{})}
+	d := &H264Decoder{proc: cmd, stdin: stdin, frames: frames, vcam: vc, stop: make(chan struct{})}
 	go d.readOutput(stdout)
 	return d, nil
 }
@@ -67,6 +95,9 @@ func (d *H264Decoder) Close() {
 		_ = d.stdin.Close()
 		_ = d.proc.Process.Kill()
 		_, _ = d.proc.Process.Wait()
+		if d.vcam != nil {
+			d.vcam.Close()
+		}
 	})
 }
 
