@@ -11,6 +11,7 @@ import (
 	"github.com/mycam/mycam/internal/receiver"
 	"github.com/mycam/mycam/internal/signaling"
 	"github.com/mycam/mycam/internal/store"
+	"github.com/mycam/mycam/internal/virtualcam"
 )
 
 func main() {
@@ -48,6 +49,30 @@ func main() {
 	if dir, err := filepath.Abs(filepath.Dir(*dbPath)); err == nil {
 		srv.SetDataDir(dir)
 	}
+
+	// Idle test card: while no phone is streaming, the ring carries a live
+	// test pattern (SMPTE bars + clock + pairing QR) so virtual camera
+	// consumers see a real image instead of black. The caption provider reads
+	// live server state every rendered frame.
+	idle, err := receiver.NewIdleFeed(virtualcam.Config{Width: 1280, Height: 720, FPS: 30})
+	if err != nil {
+		log.Fatalf("idle feed init: %v", err)
+	}
+	idle.SetCaption(func() receiver.IdleCardCaption {
+		uri := srv.PairingURI()
+		status := "No camera connected - scan the QR to pair"
+		if uri == "" {
+			status = "No camera connected - pair from the dashboard"
+		}
+		return receiver.IdleCardCaption{
+			Title:  "MyCam Camera",
+			Status: status,
+			URI:    uri,
+		}
+	})
+	idle.Start()
+	defer idle.Close()
+
 	log.Printf("My_Cam PC companion listening on %s:%d (advertised as %s)", *host, *port, *host)
 	if err := http.Serve(ln, srv.Handler()); err != nil {
 		log.Fatal(err)

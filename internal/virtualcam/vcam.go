@@ -100,7 +100,12 @@ func New(name string, cfg Config) (*Writer, error) {
 		wn,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("vcam: CreateFileMapping(%s): %w", name, err)
+		// ERROR_ALREADY_EXISTS is not a failure: the named mapping already
+		// exists (e.g. a peer producer created it) and the returned handle
+		// references it. Reuse it so multiple producers share one ring.
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return nil, fmt.Errorf("vcam: CreateFileMapping(%s): %w", name, err)
+		}
 	}
 	view, err := windows.MapViewOfFile(handle, fileMapAllAccess, 0, 0, 0)
 	if err != nil {
@@ -174,6 +179,15 @@ func (w *Writer) Write(frame []byte) error {
 	storeWriteMs(h, uint64(time.Now().UnixMilli()))
 	w.seq++
 	return nil
+}
+
+// SyncSeq re-aligns this writer's private seq counter with the shared header,
+// then advances by one. Required for a secondary producer (e.g. the idle test
+// card) that only writes while the primary feed is paused: the reader indexes a
+// slot by the header seq and validates slot seq against it, so a resumed
+// producer must continue the header's sequence rather than restart at 1.
+func (w *Writer) SyncSeq() {
+	w.seq = loadSeq(w.hdr) + 1
 }
 
 // SetResolution updates the advertised geometry. Callers must restart the

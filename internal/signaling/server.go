@@ -94,6 +94,23 @@ func (s *Server) handlePairStart(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// PairingURI returns the current pairing URI (mycam://...) to embed on the
+// idle test card, or "" when no pairing is active. Safe to call from a
+// rendering goroutine; expired pairings are cleared here too.
+func (s *Server) PairingURI() string {
+	s.mu.Lock()
+	p := s.pairing
+	if p != nil && time.Now().After(p.ExpiresAt) {
+		s.pairing = nil
+		p = nil
+	}
+	s.mu.Unlock()
+	if p == nil {
+		return ""
+	}
+	return s.qrData(p.Token)
+}
+
 func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	p := s.pairing

@@ -10,6 +10,12 @@ import (
 	"github.com/mycam/mycam/internal/virtualcam"
 )
 
+// livePublishers counts ring writers that have actually committed at least one
+// frame. The idle test card produces only while it is zero, so a live session
+// hands the virtual camera feed over the moment its first decoded frame lands
+// and reclaims it when the last publisher stops.
+var livePublishers atomic.Int32
+
 // yuy2Sink consumes ffmpeg's raw YUY2 output — a byte stream of back-to-back
 // fixed-size frames — from an io.Reader. Each full frame is published into the
 // virtual camera ring buffer (when a writer is attached) and forwarded to the
@@ -27,6 +33,7 @@ type yuy2Sink struct {
 	fwdOK      atomic.Bool
 	nFrames    atomic.Int64
 	firstLog   sync.Once
+	published  atomic.Bool // has at least one frame reached the ring
 	start      time.Time
 }
 
@@ -46,6 +53,11 @@ func (s *yuy2Sink) Start(src io.Reader) {
 // it into frameBytes-sized frames.
 func (s *yuy2Sink) run(src io.Reader) {
 	defer s.wg.Done()
+	defer func() {
+		if s.published.Load() {
+			livePublishers.Add(-1)
+		}
+	}()
 	frame := make([]byte, s.frameBytes)
 	pos := 0
 	tmp := make([]byte, 64*1024)
@@ -88,8 +100,16 @@ func (s *yuy2Sink) publish(frame []byte) {
 		log.Printf("vcam: ring frames=%d at %v", n, time.Since(s.start).Round(time.Millisecond))
 	}
 	if s.w != nil {
+		if !s.published.Load() {
+			// First frame: continue the shared header's sequence so the ring
+			// slot indexing stays seamless when handing over from the idle
+			// card (whose writer otherwise would be overwritten with seq=1).
+			s.w.SyncSeq()
+		}
 		if err := s.w.Write(frame); err != nil {
 			log.Printf("vcam: ring write: %v", err)
+		} else if !s.published.Swap(true) {
+			livePublishers.Add(1)
 		}
 	}
 	if s.fwdOK.Load() {

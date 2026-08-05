@@ -102,6 +102,60 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSecondWriterReusesMapping exercises the idle-feed handoff case: a second
+// producer opens the same named mapping while the first is still alive. The
+// existing mapping must be reused (ERROR_ALREADY_EXISTS is not a failure) and
+// SyncSeq lets the second producer continue the header's sequence.
+func TestSecondWriterReusesMapping(t *testing.T) {
+	name := fmt.Sprintf("MyCamVcam_reuse_%d", time.Now().UnixNano())
+	w1, err := New(name, Config{Width: 128, Height: 96, FPS: 30})
+	if err != nil {
+		t.Fatalf("New (first): %v", err)
+	}
+	defer w1.Close()
+
+	frame := make([]byte, w1.FrameBytes())
+	for i := range frame {
+		frame[i] = 1
+	}
+	if err := w1.Write(frame); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+
+	// Second producer on the same mapping must succeed even though the object
+	// already exists.
+	w2, err := New(name, Config{Width: 128, Height: 96, FPS: 30})
+	if err != nil {
+		t.Fatalf("New (second): %v", err)
+	}
+	defer w2.Close()
+
+	// Continue the sequence from the header instead of restarting at 1.
+	w2.SyncSeq()
+	for i := range frame {
+		frame[i] = 2
+	}
+	if err := w2.Write(frame); err != nil {
+		t.Fatalf("second Write: %v", err)
+	}
+
+	r, err := Open(name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer r.Close()
+	got, err := r.Latest()
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if got.Seq != 2 {
+		t.Fatalf("Latest seq = %d, want 2 (sequence continued across writers)", got.Seq)
+	}
+	if got.Data[0] != 2 {
+		t.Fatalf("Latest payload = %d, want 2 (second writer's frame)", got.Data[0])
+	}
+}
+
 // TestWrapAround exercises slot reuse past the ring depth, the classic
 // producer-beats-consumer case.
 func TestWrapAround(t *testing.T) {
