@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	"github.com/mycam/mycam/internal/virtualcam"
 )
@@ -49,7 +50,20 @@ type H264Decoder struct {
 	stop   chan struct{}
 	once   sync.Once
 	wg     sync.WaitGroup
+
+	// feed buffers NAL units so they can be written to ffmpeg1 in ~100ms
+	// bursts. ffmpeg's h264 demuxer paces its output on a thin real-time
+	// stream (measured ~1fps until EOF/close), but decodes instantly when
+	// given chunked input; the shim turns continuous 30fps NAL arrival into
+	// bursty writes (pacedtest: first frame 162ms vs 18.6s unshimmed).
+	feed    chan []byte
+	feedErr chan error
 }
+
+const (
+	feedShimPeriod  = 100 * time.Millisecond
+	feedShimMaxBuf  = 256 * 1024
+)
 
 // newH264Decoder spawns the decoder + MJPEG encoder pair. The ring writer vw
 // may be nil, in which case frames are only forwarded to the MJPEG preview.
@@ -118,19 +132,68 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 		mjpegProc: enc,
 		frames:    frames,
 		stop:      make(chan struct{}),
+		feed:      make(chan []byte, 1024),
+		feedErr:   make(chan error, 1),
 	}
 	d.sink = newYuy2Sink(w*h*2, vw, encIn)
 	d.sink.Start(decOut)
-	d.wg.Add(1)
+	d.wg.Add(2)
+	go d.feedLoop()
 	go d.readMjpeg(encOut)
 	return d, nil
 }
 
-// WriteNAL feeds one NAL unit (Annex-B format, start code included) into the
-// decoder.
+// WriteNAL queues one NAL unit (Annex-B format, start code included) for the
+// decoder. Returns io.EOF after Close, or a decode error if ffmpeg1 exits.
 func (d *H264Decoder) WriteNAL(nalu []byte) error {
-	_, err := d.stdin.Write(nalu)
-	return err
+	select {
+	case d.feed <- nalu:
+		return nil
+	case err := <-d.feedErr:
+		return err
+	case <-d.stop:
+		return io.EOF
+	}
+}
+
+// feedLoop drains the NAL queue into ffmpeg1's stdin in bursts: accumulated
+// data is flushed every feedShimPeriod, or early once it exceeds feedShimMaxBuf.
+func (d *H264Decoder) feedLoop() {
+	defer d.wg.Done()
+	buf := make([]byte, 0, feedShimMaxBuf)
+	tick := time.NewTicker(feedShimPeriod)
+	defer tick.Stop()
+	flush := func() {
+		if len(buf) == 0 {
+			return
+		}
+		for len(buf) > 0 {
+			n, err := d.stdin.Write(buf)
+			if err != nil {
+				select {
+				case d.feedErr <- err:
+				default:
+				}
+				buf = buf[:0]
+				return
+			}
+			buf = buf[n:]
+		}
+	}
+	for {
+		select {
+		case nalu := <-d.feed:
+			buf = append(buf, nalu...)
+			if len(buf) >= feedShimMaxBuf {
+				flush()
+			}
+		case <-tick.C:
+			flush()
+		case <-d.stop:
+			flush()
+			return
+		}
+	}
 }
 
 func (d *H264Decoder) Close() {

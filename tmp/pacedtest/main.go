@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4/pkg/media/h264reader"
@@ -161,7 +162,9 @@ func main() {
 	}
 
 	frameSize := 1280 * 720 * 2
-	frameCh := make(chan int)
+	var startNano = time.Now().UnixNano()
+	var firstWriteNano atomic.Int64
+	reported := make(chan struct{})
 	go func() {
 		buf := new(bytes.Buffer)
 		tmp := make([]byte, 64*1024)
@@ -173,11 +176,17 @@ func main() {
 				for buf.Len() >= frameSize {
 					buf.Next(frameSize)
 					n++
-					frameCh <- n
+					if n == 1 {
+						fw := time.Duration(firstWriteNano.Load())
+						fmt.Printf("mode=%s first frame after %v (IDR at %v)\n", mode, time.Duration(time.Now().UnixNano()-startNano), fw)
+						close(reported)
+					}
+					if n == 10 {
+						fmt.Printf("mode=%s frame 10 at %v\n", mode, time.Duration(time.Now().UnixNano()-startNano))
+					}
 				}
 			}
 			if err != nil {
-				close(frameCh)
 				return
 			}
 		}
@@ -201,7 +210,6 @@ func main() {
 		}
 		buf = nil
 	}
-	first := time.Time{}
 
 	shim := mode == "shim" || mode == "shim2"
 	shimPeriod := time.Millisecond * 100
@@ -209,21 +217,23 @@ func main() {
 		shimPeriod = time.Millisecond * 200
 	}
 	var shimTick *time.Ticker
-	var tickCh <-chan time.Time
 	if shim {
 		shimTick = time.NewTicker(shimPeriod)
-		tickCh = shimTick.C
+		defer shimTick.Stop()
 	}
 
-feed:
+	finishAt := time.Now().Add(8 * time.Second)
 	for {
 		if shim {
 			select {
-			case <-tickCh:
+			case <-shimTick.C:
 				writeAll()
 				continue
 			default:
 			}
+		}
+		if time.Now().After(finishAt) {
+			break
 		}
 		nal, err := reader.NextNAL()
 		if err != nil {
@@ -246,45 +256,11 @@ feed:
 		buf = append(buf, nal.Data...)
 		if typ == 5 && firstWrite.IsZero() {
 			firstWrite = time.Now()
+			firstWriteNano.Store(firstWrite.UnixNano() - start.UnixNano())
 		}
-
-		if !shim {
-			select {
-			case n := <-frameCh:
-				if n == 1 {
-					first = time.Now()
-					fmt.Printf("mode=%s first frame after %v (IDR at %v)\n", mode, first.Sub(start), firstWrite.Sub(start))
-				}
-				if n == 10 {
-					fmt.Printf("mode=%s frame 10 at %v\n", mode, time.Since(start))
-					break feed
-				}
-			default:
-			}
-		}
-	}
-	if shim {
-		shimTick.Stop()
 	}
 	writeAll()
-	if shim {
-		// drain remaining frames
-		deadline := time.Now().Add(2 * time.Second)
-		for n := range frameCh {
-			if n == 1 {
-				first = time.Now()
-				fmt.Printf("mode=%s first frame after %v (IDR at %v)\n", mode, first.Sub(start), firstWrite.Sub(start))
-			}
-			if n == 10 {
-				fmt.Printf("mode=%s frame 10 at %v\n", mode, time.Since(start))
-				break
-			}
-			if time.Now().After(deadline) {
-				fmt.Printf("mode=%s timeout waiting for frames\n", mode)
-				break
-			}
-		}
-	}
+	<-reported
 	_ = decIn.Close()
 	_ = dec.Process.Kill()
 	_, _ = dec.Process.Wait()
