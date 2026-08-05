@@ -2,10 +2,12 @@ package com.mycam.app
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Surface
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
@@ -21,6 +23,7 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyOrientationPolicy()
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -44,9 +47,32 @@ class MainActivity : AppCompatActivity(), StreamController.StreamUi {
         controller.onDisplayRotation(currentDisplayRotation())
     }
 
+    override fun onResume() {
+        super.onResume()
+        applyOrientationPolicy()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         controller.onDisplayRotation(currentDisplayRotation())
+    }
+
+    /**
+     * Respect the phone's auto-rotate lock: when the user has rotation
+     * unlocked, the activity rotates with the device; when the lock is on,
+     * we pin to the current orientation so the camera feed/UI don't flip.
+     */
+    private fun applyOrientationPolicy() {
+        val autoRotate = try {
+            Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION)
+        } catch (e: Settings.SettingNotFoundException) {
+            1
+        }
+        requestedOrientation = if (autoRotate == 0) {
+            ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     @Suppress("DEPRECATION")
