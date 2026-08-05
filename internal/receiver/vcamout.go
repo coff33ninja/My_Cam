@@ -1,180 +1,96 @@
 package receiver
 
 import (
+	"io"
 	"log"
 	"sync"
-	"syscall"
+	"sync/atomic"
 
 	"github.com/mycam/mycam/internal/virtualcam"
-	"golang.org/x/sys/windows"
 )
 
-// Named-pipe flags and error codes (not all are exposed by x/sys).
-const (
-	pipeAccessInbound    = 0x0001          // PIPE_ACCESS_INBOUND
-	pipeTypeByte         = 0x0000          // PIPE_TYPE_BYTE
-	pipeReadModeByte     = 0x0000          // PIPE_READMODE_BYTE
-	pipeWait             = 0x0000          // PIPE_WAIT (blocking)
-	fileFlagOverlapped   = 0x40000000      // FILE_FLAG_OVERLAPPED
-	errIoPending         = syscall.Errno(997)
-	errOperationAborted  = syscall.Errno(995)
-	errPipeConnected     = syscall.Errno(535)
-	errBrokenPipe        = syscall.Errno(109)
-	pipeBufferSize       = 1 << 16
-)
-
-// vcamOut drains ffmpeg's raw YUY2 output from a named pipe into the virtual
-// camera ring buffer. ffmpeg writes the second output to "\\.\pipe\<ring>"
-// (Windows named pipes are addressable as file paths); this side creates the
-// pipe, waits for ffmpeg to connect, then copies every fixed-size frame into
-// the ring. The ring writer must exist before the pipe so the frame geometry
-// is known.
+// yuy2Sink consumes ffmpeg's raw YUY2 output — a byte stream of back-to-back
+// fixed-size frames — from an io.Reader. Each full frame is published into the
+// virtual camera ring buffer (when a writer is attached) and forwarded to the
+// MJPEG encoder process so the dashboard keeps receiving JPEG previews.
 //
-// All I/O is overlapped on a single manual-reset event so Close() can cancel
-// a pending ConnectNamedPipe or ReadFile and never hang session teardown.
-type vcamOut struct {
-	w    *virtualcam.Writer
-	pipe windows.Handle
-	ev   windows.Handle
-	stop chan struct{}
-	once sync.Once
-	wg   sync.WaitGroup
+// The frame size is fixed for the lifetime of the feed and must match the
+// geometry the decoder scales to; the ring writer, if any, must agree.
+type yuy2Sink struct {
+	frameBytes int
+	w          *virtualcam.Writer // nil => preview only, no ring publish
+	mjpeg      io.WriteCloser     // forward target (MJPEG encoder stdin)
+	stop       chan struct{}
+	once       sync.Once
+	wg         sync.WaitGroup
+	fwdOK      atomic.Bool
 }
 
-// newVcamOut creates the named pipe and starts the drain loop. A non-nil
-// error means YUY2 output is unavailable; the caller should continue without
-// it (MJPEG preview still works).
-func newVcamOut(vw *virtualcam.Writer) (*vcamOut, error) {
-	pn, err := windows.UTF16PtrFromString(`\\.\pipe\` + vw.Name())
-	if err != nil {
-		return nil, err
-	}
-	pipe, err := windows.CreateNamedPipe(
-		pn,
-		pipeAccessInbound|fileFlagOverlapped,
-		pipeTypeByte|pipeReadModeByte|pipeWait,
-		1,
-		0,
-		pipeBufferSize,
-		0,
-		nil,
-	)
-	if err != nil {
-		return nil, err
-	}
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		windows.CloseHandle(pipe)
-		return nil, err
-	}
-	v := &vcamOut{w: vw, pipe: pipe, ev: ev, stop: make(chan struct{})}
-	v.wg.Add(1)
-	go v.run()
-	return v, nil
+func newYuy2Sink(frameBytes int, vw *virtualcam.Writer, mjpeg io.WriteCloser) *yuy2Sink {
+	s := &yuy2Sink{frameBytes: frameBytes, w: vw, mjpeg: mjpeg, stop: make(chan struct{})}
+	s.fwdOK.Store(true)
+	return s
 }
 
-func (v *vcamOut) run() {
-	defer v.wg.Done()
-	if err := v.connect(); err != nil {
-		return
-	}
+// Start begins draining src in the background. Call exactly once.
+func (s *yuy2Sink) Start(src io.Reader) {
+	s.wg.Add(1)
+	go s.run(src)
+}
 
-	fb := v.w.FrameBytes()
-	frame := make([]byte, fb)
+// run reads the raw stream, buffers a partial frame across reads, and splits
+// it into frameBytes-sized frames.
+func (s *yuy2Sink) run(src io.Reader) {
+	defer s.wg.Done()
+	frame := make([]byte, s.frameBytes)
 	pos := 0
-	tmp := make([]byte, pipeBufferSize)
+	tmp := make([]byte, 64*1024)
 	for {
-		n, rerr := v.readPipe(tmp)
+		n, rerr := src.Read(tmp)
 		if n > 0 {
-			src := tmp[:n]
-			for len(src) > 0 {
-				need := fb - pos
-				if len(src) < need {
-					copy(frame[pos:], src)
-					pos += len(src)
-					src = nil
+			seg := tmp[:n]
+			for len(seg) > 0 {
+				need := s.frameBytes - pos
+				if len(seg) < need {
+					copy(frame[pos:], seg)
+					pos += len(seg)
+					seg = nil
 				} else {
-					copy(frame[pos:], src[:need])
-					if werr := v.w.Write(frame); werr != nil {
-						log.Printf("vcam: ring write: %v", werr)
-					}
+					copy(frame[pos:], seg[:need])
+					s.publish(frame)
 					pos = 0
-					src = src[need:]
+					seg = seg[need:]
 				}
 			}
 		}
-		// Clean close (0 bytes) or pipe error ends the drain loop.
-		if rerr != nil || n == 0 {
+		if rerr != nil {
 			return
 		}
 	}
 }
 
-// connect accepts the pipe client (ffmpeg), blocking on the overlapped event
-// until connected or cancelled by Close().
-func (v *vcamOut) connect() error {
-	var ov windows.Overlapped
-	ov.HEvent = v.ev
-	if err := windows.ResetEvent(v.ev); err != nil {
-		return err
-	}
-	err := windows.ConnectNamedPipe(v.pipe, &ov)
-	switch err {
-	case nil, errPipeConnected:
-		return nil
-	case errIoPending:
-		if !v.waitForEvent() {
-			return errOperationAborted
+// publish commits one full frame to the ring and forwards it to the encoder.
+func (s *yuy2Sink) publish(frame []byte) {
+	if s.w != nil {
+		if err := s.w.Write(frame); err != nil {
+			log.Printf("vcam: ring write: %v", err)
 		}
-		var n uint32
-		return windows.GetOverlappedResult(v.pipe, &ov, &n, false)
-	default:
-		return err
+	}
+	if s.fwdOK.Load() {
+		if _, err := s.mjpeg.Write(frame); err != nil {
+			// Encoder went away; keep feeding the ring, stop forwarding.
+			log.Printf("vcam: mjpeg encoder input: %v", err)
+			s.fwdOK.Store(false)
+		}
 	}
 }
 
-// readPipe performs one overlapped read, waiting on the event. Returns bytes
-// read and the completion error.
-func (v *vcamOut) readPipe(tmp []byte) (int, error) {
-	var ov windows.Overlapped
-	ov.HEvent = v.ev
-	if err := windows.ResetEvent(v.ev); err != nil {
-		return 0, err
-	}
-	var n uint32
-	err := windows.ReadFile(v.pipe, tmp, &n, &ov)
-	if err == nil {
-		return int(n), nil
-	}
-	if err != errIoPending {
-		return int(n), err
-	}
-	if !v.waitForEvent() {
-		return 0, errOperationAborted
-	}
-	err = windows.GetOverlappedResult(v.pipe, &ov, &n, false)
-	if err == errBrokenPipe {
-		return int(n), err
-	}
-	return int(n), err
-}
-
-// waitForEvent blocks until the I/O event fires. Close() cancels pending I/O,
-// which signals the event, so this always returns once Close() runs.
-func (v *vcamOut) waitForEvent() bool {
-	s, err := windows.WaitForSingleObject(v.ev, windows.INFINITE)
-	return err == nil && s == windows.WAIT_OBJECT_0
-}
-
-// Close cancels pending I/O, disconnects the pipe, and waits for the drain
-// loop to exit. Safe to call more than once.
-func (v *vcamOut) Close() {
-	v.once.Do(func() {
-		close(v.stop)
-		_ = windows.CancelIoEx(v.pipe, nil)
-		_ = windows.DisconnectNamedPipe(v.pipe)
-		_ = windows.CloseHandle(v.pipe)
-		_ = windows.CloseHandle(v.ev)
-		v.wg.Wait()
+// Close stops forwarding and waits for the drain loop. The reader's EOF (from
+// the decoder process being killed) is what actually terminates the loop.
+func (s *yuy2Sink) Close() {
+	s.once.Do(func() {
+		close(s.stop)
+		_ = s.mjpeg.Close()
+		s.wg.Wait()
 	})
 }
