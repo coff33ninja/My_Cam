@@ -63,8 +63,17 @@ not change during a session.
   = less downgrade pressure); the same binary is future-proof across PC tiers.
 - `set_quality` from the dashboard chooses a source preset and/or the output
   target independently; source can be high-res, output stays fixed.
-- Telemetry (RTT, loss, jitter, thermal) drives the auto-downgrade of the
+- Telemetry (RTT via control-channel ping/pong, loss, jitter, Wi-Fi RSSI,
+  encode/decode throughput, thermal) drives the auto-downgrade of the
   *source*; the output target is only changed by the user.
+- **Anti-oscillation (2026-08-06):** a capability-driven downgrade — encode or
+  decode fps below the step's target, i.e. the source or sink has proven it
+  cannot sustain that step — permanently caps the controller's ceiling at that
+  step for the session. Network-driven downgrades (loss/RTT/jitter/RSSI) leave
+  the ceiling alone and recover when the link does. This settles the observed
+  live oscillation (4K/1080p → ~3fps → downgrade → 30fps at 720p → re-upgrade →
+  downgrade every ~20–40s) into one downgrade to the sustainable step. The
+  ceiling resets each session (SPEC §7.2.1).
 - Faster machines get higher source quality automatically (better decode headroom
   = less downgrade pressure); the same binary is future-proof across PC tiers.
 

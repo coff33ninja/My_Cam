@@ -12,6 +12,189 @@ Android phone → WebRTC → Windows PC, exposed as a native virtual camera. Cam
 
 The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` encodes a test pattern with x264, streams H.264 over WebRTC/UDP, `mycam` decodes it via an ffmpeg subprocess pipeline, publishes YUY2 frames into a shared-memory ring, and serves an MJPEG preview + dashboard over HTTP. First-frame latency was debugged from 6.7s down to ~616ms (sustained ~29fps); root cause was sender-side per-slice pacing, now fixed (FINDINGS_phase1.md). The DirectShow virtual camera filter (`vcam-filter/`) is implemented and **verified end-to-end**: `scripts/verify-vcam.ps1` starts the ring producer, builds a filter→renderer graph, and confirms real YUY2 1280×720@30 ring content flows at ~30fps (ADR-004 documents the ring-mapping trap it exposed). The Media Foundation virtual camera backend (`vcam-mf/`) is implemented and **verified**: `scripts/verify-vcam-mf.ps1` registers a persistent "MyCam Camera" device via `MFCreateVirtualCamera`, confirms it enumerates through `MFEnumDeviceSources`, and the in-process harness activates the source, installs an allocator, and pulls 12 full 1280×720 YUY2 frames carrying real ring content. The ring now also carries a live standby test card (SMPTE bars, sweeping line, status text, clock, pairing QR) whenever no phone is connected — a Go-side idle feed (`internal/receiver/idlefeed.go`) fills the ring at 1280×720@30 and hands off to/from live sessions in-process, so the virtual camera never shows black while waiting to pair. The Android app (`android/app`) implements the full SPEC §5 contract: CameraX capture with an ImageAnalysis consumer, WebRTC transport (H.264 via MediaCodec hardware encoder through `DefaultVideoEncoderFactory`, mDNS off for plain LAN host candidates), a `control` RTCDataChannel, ZXing QR pairing into the `mycam://pair?...` URI, a WebSocket signaling relay, Camera2+MediaCodec capability probing, an encode probe for the E2E handshake, and periodic telemetry. It is orchestrated by `StreamController` and kept alive by a foreground `StreamService` (camera lifecycle owned by the service so capture survives the activity). `:app:assembleDebug` is green (APK ≈ 50 MB). It has **not** been run on a physical device yet. Two environment quirks were discovered and are documented in ADR-002: the FrameServer service must be running, and the source CLSID must be registered machine-wide (HKLM) because FrameServer runs as a service account. Quality adaptation engine and PC diagnostics are implemented with tests.
 
+## 2.1 Session work — 2026-08-06: adaptive quality stabilization
+
+The live phone session (Xiaomi 2209116AG) proved the quality engine oscillated: at
+4K/1080p the phone sustains only ~3-5 fps (frames ~200-370 KB, decoder output
+`decode=3.5`), the engine downgraded to 720p where it held 30 fps, then re-upgraded
+into 1080p and cycled every ~20-40s. Two fixes shipped this session:
+
+- **Anti-oscillation ceiling cap (PC, `internal/quality/adaptive.go`).** A
+  downgrade driven by encode/decode throughput below the step's target now
+  permanently caps the controller's ceiling at that step for the session, so
+  the engine settles at the highest config the pair can actually sustain.
+  Network-driven downgrades (loss/RTT/jitter/RSSI) still recover. Verified:
+  live log shows a single downgrade with `| ceiling capped at step N`; tests in
+  `adaptive_test.go` (`TestDecodeFPSLagDowngradeAndBlocksRecovery`,
+  `TestLossDowngradeDoesNotCapCeiling`).
+- **Telemetry fixes.**
+  - *Android encode fps/bitrate were 1000× too large* — `WebRtcController.kt`
+    `StatsState` divided the microsecond delta by 1e6 (seconds) but applied the
+    `*1000` factors for ms; `enfps=3498` was really ~3.5 fps. Now measured as
+    real deltas over the stats window.
+  - *PC RTT was always 0* — ICE candidate-pair RTT is unreliable in pion stats;
+    the PC now measures RTT via control-channel `ping`/`pong`
+    (`internal/receiver/control.go` `PingRTT`) each quality tick, with ICE as
+    fallback.
+  - *Wi-Fi RSSI now feeds the engine* — new `Input.WiFiRSSI` + `RSSIDowngrade`
+    config (default −80 dBm): weak signal steps the source down before loss
+    spikes.
+- PC side rebuilt + deployed via the `MyCamDev` scheduled task (mycam.exe, pid
+  33540). Android APK rebuilt with the enfps fix at
+  `android/app/build/outputs/apk/debug/app-debug.apk`; the 01:29 session log
+  confirmed the new APK is on the phone — `enfps` now reports real throughput
+  (2 → 1 fps) and `rtt` is live (2–8 ms), and both capability downgrades fired
+  with `| ceiling capped at step N` (4K → 1080p), so the anti-oscillation cap is
+  working end to end. See §2.2 for the new bottleneck this exposed.
+
+## 2.2 Under investigation — phone encode path caps at 1–3 fps (2026-08-06)
+
+The live session that validated the fixes exposed the next problem, and it is
+**our phone-side encode path, not the network or a stale APK** (the rebuilt APK
+is installed and confirmed live — `enfps` reads real now). With RTT 2–8 ms, 0%
+loss, and Wi-Fi RSSI −39 to −50 dBm (healthy), the phone sustains only **1–3
+fps at 1080p/4K** in our pipeline — while ASUS GlideX delivers smooth **1080p60**
+on the same phone over the same link. Earlier sessions reached 30 fps at 720p,
+so the cliff is between 720p and 1080p.
+
+Confirmed from the code:
+
+1. **The encode path is a per-frame CPU copy chain.** CameraX `ImageAnalysis`
+   (1080p/4K) → `YuvConverter.imageToI420` allocates a fresh
+   `JavaI420Buffer` (12 MB at 4K) and copies all three planes row-by-row
+   (`capture/YuvConverter.kt`) → `onFrameCaptured` pushes the Java buffer,
+   which libwebrtc copies again into native memory for the MediaCodec input.
+   That is multiple full-frame CPU memcpys plus per-frame heap allocation —
+   the cost scales with pixels, which is exactly why 720p (30 fps) collapses
+   to ~2 fps at 4K and ~3 fps at 1080p.
+2. **`DefaultVideoEncoderFactory(rootEglBase.eglBaseContext, true, true)`
+   enables OpenH264 software-encode fallback** (`transport/WebRtcController.kt`
+   line 95). If the device ever falls back to the software encoder (profile or
+   hardware-negotiation mismatch — we force Constrained Baseline,
+   `profile-level-id=42001f`), software H.264 at 1080p caps at a few fps.
+   Which encoder actually runs is not yet logged.
+3. **`setOutputImageRotationEnabled(true)` adds a CPU rotation copy** of every
+   buffer so the stream is upright on the PC (Pion/ffmpeg ignore rotation
+   metadata). Correct, but it costs another full-frame copy at high res.
+4. **Rebinds stall the feed.** Each `set_quality` rebinds the CameraX analysis
+   use case; the log shows 1–2.4 s feed gaps and near-empty 32-byte flushes
+   right after downgrades — the auto-adjustment makes the lag visibly worse
+   while the phone restarts its encode path.
+
+The reference design is GlideX's: feed MediaCodec **from a camera Surface**
+(zero-copy, encoder consumes sensor output directly) instead of a CPU YUV
+round-trip. That is how the same phone sustains 1080p60.
+
+**Fix plan (next):**
+1. Log which encoder is actually used (`MediaCodecVideoEncoder` hardware vs
+   OpenH264) and prefer hardware-only (drop `enableOpenH264`, or verify HW
+   path). Quickest potential win.
+2. Reuse a single `JavaI420Buffer` per resolution instead of allocating per
+   frame; drop the CameraX output-rotation copy if measurable.
+3. Proper fix: replace the `ImageProxy → I420 → push` path with the zero-copy
+   camera-Surface → encoder path (libwebrtc `Camera2VideoCapturer` via
+   `SurfaceTextureHelper`, `createVideoSource(true)`), keeping CameraX +
+   ImageAnalysis for the QR-scan phase only. This is the GlideX-equivalent
+   pipeline and the real fix for 60 fps at 1080p.
+ 4. Parked separately: manual quality override (Manual vs Dynamic, dashboard
+    HTML + Android settings) so a user can pin a preset and stop the auto loop
+    from rebinding/stalling the feed.
+
+## 2.3 Roadmap — quality control enhancements (captured 2026-08-06)
+
+Ideas from the session, ordered roughly by dependency. None started yet.
+
+1. **60 fps and 2K ladder steps.** The ladder tops at 30 fps and 1080p
+   today; add 720p60 / 1080p60 / 2K (2560×1440) presets. **The device is
+   already asked what it can do**: `CapabilityProbe.standardLadder` includes
+   2560×1440 (`probe/CapabilityProbe.kt:28`), filtered against the sensor's
+   real YUV_420_888 output sizes and reported in `CapabilityReport.sizes`, and
+   `quality.BuildLadder` (`internal/quality/adaptive.go:343`) builds steps
+   purely from that report — so a 2K step appears automatically when the
+   device says it can. What actually blocks 2K/60 fps is **not** probing, it is:
+   the CPU copy chain (§2.2), the 10 Mbps bitrate ceiling (item 6 — `bitrateFor`
+   wants ~11 Mbps for 2K30, ~26 Mbps for 4K30), and the 720p30 output target
+   (item 7). Probe-driven ladder construction also means 4K60 should not be
+   offered unless the device reports it.
+2. **Manual 30/60 fps override (Android app + PC).** Merge into the parked
+   Manual-vs-Dynamic override (§2.2 fix-plan item 4): the locked preset gains a
+   framerate selector, on both the dashboard HTML and Android settings.
+3. **Two-way settings sync (PC ⇄ Android).** One source of truth for the ladder,
+   presets, thresholds, and the override, mirrored across both ends. Reuse the
+   existing `control` RTCDataChannel with a small versioned settings protocol
+   (send → apply → ack → persist). Open question: which side is authoritative —
+   PC drives and phone confirms against its probe results, or full mirroring.
+4. **Link-aware enforcement / auto-adjust.** Extend the adaptive engine inputs
+   with **Wi-Fi connected state** (link up/down, AP handoff, cellular fallback)
+   as a first-class signal, and enforce the override (Manual = engine suspended;
+   Dynamic = current auto behavior). Open question: what to do on a mid-session
+   Wi-Fi drop — hold the last step, force the minimum, or pause the feed.
+5. **Codec + bitrate-mode capability reporting (device → PC).** Extend the
+   existing probe/report path so the PC knows what the phone can really do
+   before recommending or negotiating:
+   - **H.265/HEVC detection** — `CapabilityProbe.detectEncoders()` already flags
+     `h265` when a hardware HEVC encoder exists, but it is a name-only boolean.
+     Add per-codec detail: the actual MediaCodec component name, hw/sw flag,
+     supported sizes and fps ranges (`MediaCodecInfo.CodecCapabilities
+     .videoCapabilities` for `video/hevc`), and a 0-byte or short media
+     encode probe for HEVC (today `EncodeProbe.kt` hardcodes `video/avc` +
+     VBR only).
+   - **VBR/CBR capability flags** — per codec, report
+     `EncoderCapabilities.isBitrateModeSupported(CBR / VBR / CBR_FD)` so the
+     PC can pick a preset that the encoder will actually honor (today the
+     encode probe assumes VBR and the live path runs under a fixed 10 Mbps
+     ceiling).
+   - **Reporting** — extend `CapabilityReport` (`control/CapabilityReport.kt`,
+      delivered as `probe_result`) with a per-codec list: `name`, `hw`,
+      `sizes`, `fps_range`, `bitrate_modes`. Consumed on the PC by the quality
+      engine (ladder construction) and the E2E handshake. Prerequisite for
+      SPEC §5's "H.265 negotiated only when both ends confirm support" and the
+      §7.3/§7.4 capability pass, and for roadmap item 1 (which 60 fps steps to
+      offer).
+6. **Raise the bitrate ceiling — no hard 10 Mbps cap on either end.** The phone
+   encoder is pinned to `DEFAULT_BITRATE_BPS = 10_000_000`
+   (`core/StreamController.kt:65`, applied as sender `RtpParameters
+   .maxBitrateBps` in `WebRtcController.setVideoMaxBitrate`). That ceiling is
+   likely part of why high-res looks soft even when the link is fine, and it
+   will cap 4K and 1080p60 regardless of the encode-path fix. Plan:
+   - Make the ceiling per-preset and configurable (no magic constant), derived
+     from the ladder preset's bitrate field and bounded by **measured link
+     throughput** (`internal/receiver/session.go` `ThroughputMbps` + RTT/loss
+     telemetry), not a fixed number.
+   - Confirm the PC receive/decode path stays uncapped (it currently has no
+     `-b:v`/maxrate — ffmpeg decodes whatever arrives; keep it that way) so
+     there is no artificial limit on either end; 4K30 H.265 wants well over
+     10 Mbps, 1080p60 H.264 up to ~20 Mbps.
+   - Tie to item 5: only offer ceilings the encoder actually honors per its
+     reported CBR/VBR modes; WebRTC congestion control still backs off below
+     the ceiling when the link is saturated.
+7. **PC output target must follow the source — stop downscaling everything to
+   720p30.** Today the receiver *always* outputs 1280×720@30 regardless of what
+   the phone sends: `internal/receiver/decode.go` defaults (1280×720@30),
+   `session.go:98` (`virtualcam.Config{Width: 1280, Height: 720, FPS: 30}`),
+   and the idle feed. So even when the phone streams 1080p/4K, the vcam and
+   MJPEG preview are downscaled to 720p30 — the quality engine adjusts the
+   source while the output stays flat, i.e. the visible quality is "make
+   believe." The PC decode budget is not the limit (off-line bench: 4K→720
+   lanczos ~149 fps).
+   - **Session output target = negotiated source upper bound, not a constant.**
+     Pick the output geometry at session start from the capability report +
+     `system_check_result` (ladder top × PC decode budget × consumer
+     tolerance), so a 1080p/4K phone yields a 1080p (or higher) vcam + preview.
+   - **Constraint to respect:** the vcam/ring geometry is fixed per session —
+     the ring mapping, DirectShow/MF sources, and real consumers (Teams, OBS,
+     Camera app) expect one stable format. So the target is chosen *once per
+     session*, and mid-session ladder drops still downscale to that session
+     target. Do not flip vcam format mid-stream.
+   - **Passthrough when the source drops below the target** (e.g. phone
+     degraded to 540p): output at the source resolution rather than upscaling
+     to the session target.
+   - Dependencies: this is what makes items 1–6 observable — 1080p60 steps,
+     real CBR/VBR bitrates, and an uncapped ceiling are pointless if the PC
+     still outputs 720p30.
+8. *More additions pending — the list above was cut off mid-thought; remainder
+   to be captured next session.*
+
 ## 3. Working binaries
 
 | Binary | Source | What it does |
@@ -24,10 +207,10 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 
 | Package | Files | Status |
 | --- | --- | --- |
-| `internal/receiver` | `manager.go`, `session.go`, `decode.go`, `framestore.go`, `vcamout.go`, `control.go`, `idlefeed.go` | Core pipeline. Multi-peer manager, per-peer WebRTC sessions, ffmpeg decode (h264→YUY2→MJPEG), ring publish (session handoff via `livePublishers` count), standby test-card feed (`idlefeed.go`, SPEC §8), control channel handling. Tests: `stats_input_test.go`, `vcamout_test.go` |
+| `internal/receiver` | `manager.go`, `session.go`, `decode.go`, `framestore.go`, `vcamout.go`, `control.go`, `idlefeed.go` | Core pipeline. Multi-peer manager, per-peer WebRTC sessions, ffmpeg decode (h264→YUY2→MJPEG), ring publish (session handoff via `livePublishers` count), standby test-card feed (`idlefeed.go`, SPEC §8), control channel handling (incl. ping/pong RTT for the quality engine). Tests: `stats_input_test.go`, `vcamout_test.go` |
 | `internal/signaling` | `server.go`, `qr.go`, `index.go` | HTTP+WS server: pairing tokens (60s TTL, single-use), QR, SDP relay, source control API, preview, diagnostics |
 | `internal/virtualcam` | `vcam.go`, `ring.go`, `testcard.go`, `vcam_ring.h` | `MyCamVcam` named file mapping ring (YUY2, slot-based, watchdog `last_write_ms`). `Writer.SyncSeq` for multi-producer sequence continuity; `TestCard` renders the standby card (SMPTE bars + 5x7 text + QR). Platform-neutral API + C header contract consumed by native backends. Tests: `vcam_test.go`, `testcard_test.go` |
-| `internal/quality` | `adaptive.go` | Adaptive quality engine: sustain-first, downgrade-last; walks a caller-supplied config ladder from network/thermal signals (ADR-003) |
+| `internal/quality` | `adaptive.go` | Adaptive quality engine: sustain-first, downgrade-last; walks a caller-supplied config ladder from network/thermal signals (ADR-003). Inputs: RTT (control-channel ping), loss/jitter (stats), encode/decode fps, Wi-Fi RSSI, CPU/RAM/thermal. Capability-driven downgrades cap the ceiling for the session (anti-oscillation, SPEC §7.2.1). Tests: `adaptive_test.go` |
 | `internal/store` | `store.go` | SQLite (modernc, pure-Go): device capability profiles + stream-session learning logs (SPEC §7.3/§7.4) |
 | `internal/control` | `control.go`, `parse.go`, `report.go` | Control-channel message types, parsing, capability report structs |
 | `internal/diag` | `diag.go` | Dashboard self-test: ffmpeg on PATH, vcam ring, CPU/RAM headroom, disk, network adapters |
@@ -39,7 +222,7 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 | Package | Files | Status |
 | --- | --- | --- |
 | `capture` | `CameraController.kt`, `YuvConverter.kt`, `AnalysisFrameConsumer.kt` | CameraX Preview + ImageAnalysis; front/rear switch, torch, linear zoom, resolution/fps rebind; 1080p default analysis with 720p QR-scan phase; `setOutputImageRotationEnabled` (upright encoded frames — rotation in the pixels, not RTP metadata, which Pion/ffmpeg ignore); display-rotation rebind for portrait/landscape; continuous autofocus via `Camera2Interop`; `imageToI420` handles non-contiguous strides; analyzer thread reused across rebinds |
-| `transport` | `WebRtcController.kt`, `WebRtcListener.kt` | H.264 SEND_ONLY peer (codec preferences), `control` data channel, mDNS field trial off, encoder bitrate cap via sender `RtpParameters.maxBitrateBps` (10 Mbps ceiling; WebRTC rate control drops below it only on transport congestion), RTCStats outbound-rtp sampler (encode fps/bitrate), teardown |
+| `transport` | `WebRtcController.kt`, `WebRtcListener.kt` | H.264 SEND_ONLY peer (codec preferences), `control` data channel, mDNS field trial off, encoder bitrate cap via sender `RtpParameters.maxBitrateBps` (10 Mbps ceiling; WebRTC rate control drops below it only on transport congestion), RTCStats outbound-rtp sampler (encode fps/bitrate, measured as deltas over the stats window), teardown |
 | `signaling` | `SignalingClient.kt`, `SignalingListener.kt`, `PairingUri.kt` | OkHttp WebSocket to `/ws?token=`; offer/answer/ICE relay; `mycam://pair` URI parse |
 | `control` | `ControlMessage.kt`, `CapabilityReport.kt` | Envelope builder + all MsgTypes; capability_report / telemetry / system_check_result payloads — field-for-field mirror of `internal/control/{control,report}.go` |
 | `probe` | `CapabilityProbe.kt`, `EncodeProbe.kt` | Camera2 characteristics + MediaCodec enumeration (sizes `[w,h,fps]`, hardware_level, capabilities); standalone MediaCodec H.264 encode probe (synthetic motion frames) for the E2E handshake |

@@ -116,12 +116,12 @@ The product is camera-first. It does one thing and does it well.
 | PC → Phone | `set_quality` | resolution / fps / bitrate preset |
 | PC → Phone | `set_zoom` | zoom factor |
 | PC → Phone | `set_audio` | mic on / off |
-| Phone → PC | `telemetry` | battery, temperature, Wi-Fi RSSI, encode stats |
+| Phone → PC | `telemetry` | battery, temperature, Wi-Fi RSSI, encode stats (measured fps + bitrate) |
 | Phone → PC | `stream_event` | started / stopped / error / throttled |
 | Phone → PC | `probe_result` | result of a settings probe attempt |
 | PC → Phone | `system_check` | ask the phone to run a short encode probe (width/height/fps/samples) |
 | Phone → PC | `system_check_result` | probe outcome: ok, measured fps, bitrate, codec, start timestamp |
-| Both | `ping` / `pong` | keepalive + RTT |
+| Both | `ping` / `pong` | keepalive + RTT — the PC's adaptive engine samples round-trip time over the control channel via ping/pong (§7.2) |
 | Both | `error` | structured failure info |
 
 **E2E handshake (link verification):** `system_check` asks the phone to encode
@@ -136,7 +136,8 @@ button and the phone's in-app connection test (user-facing on both ends, §15).
 - Lost media connection → exponential backoff reconnect to the signaling server; the stream restarts automatically. Live stream = always drop old frames, never buffer.
 - Phone screen off / app backgrounded → foreground service holds the camera and stream.
 - Thermal throttling (from `telemetry`) → receiver automatically downgrades the **source** to the next-lower quality preset and notifies the user.
-- Congestion / packet loss / high latency → same downgrade path on the source: bitrate, then resolution/fps steps (4K → 1080p → 720p). The output target stays fixed for the session; quality only drops when hardware or network actually degrades.
+- Congestion / packet loss / high latency / weak Wi-Fi signal → same downgrade path on the source: bitrate, then resolution/fps steps (4K → 1080p → 720p). The output target stays fixed for the session; quality only drops when hardware or network actually degrades.
+- The downgrade path is stable against oscillation: a step the encode/decode path cannot sustain (encode/decode fps below target) is **capped off** for the rest of the session, while a network-caused downgrade recovers once the link does (§7.2.1).
 - Multiple phones → each gets its own peer, its own virtual camera, and its own controls.
 
 ## 7. Capability engine
@@ -190,6 +191,38 @@ as long as hardware and network hold; quality is lowered **only** on actual
 degradation — congestion, loss, latency, or thermal — via the source
 steps (4K → 1080p → 720p), bitrate first. The output target stays fixed for the
 session.
+
+### 7.2.1 Adaptive control loop (anti-oscillation)
+
+One controller (`internal/quality`) walks the ladder. Each evaluation tick
+combines the full signal set from both ends:
+
+- **RTT** — ping/pong round-trip over the control data channel (ICE
+  candidate-pair RTT is unreliable in pion stats, so the PC measures the data
+  path directly).
+- **Packet loss + jitter** — WebRTC inbound-video stats.
+- **Decode throughput** — frames/sec the PC's decode pipeline actually
+  publishes to the ring (ignored during the ~4s startup ramp).
+- **Encode throughput** — phone telemetry `encode_fps`/`encode_bitrate`,
+  measured as deltas over the stats window by the phone's outbound-rtp sampler.
+- **Wi-Fi RSSI** — phone telemetry; a weak signal steps the source down before
+  loss spikes.
+- **PC host load** — CPU/RAM headroom and thermal state.
+
+A sustained (SustainSamples) bad sample steps the source down; sustained good
+samples step back up, gated by a cooldown and a post-downgrade lockout.
+Downgrades split into two classes:
+
+- **Capability-driven** (encode or decode fps below the step's target — the
+  source or sink has proven it cannot sustain that step): the controller's
+  **ceiling is permanently capped at the new step for the session**, so it
+  settles at the highest config the pair can actually sustain instead of
+  re-climbing into a step it just failed (the 4K/1080p → 3fps → downgrade →
+  re-upgrade → downgrade oscillation).
+- **Network-driven** (loss, RTT, jitter, RSSI): transient; the ceiling is
+  untouched and the ladder re-climbs once the network recovers.
+
+The ceiling resets on a fresh session (new pairing/stream).
 
 ### 7.3 Profile store
 
