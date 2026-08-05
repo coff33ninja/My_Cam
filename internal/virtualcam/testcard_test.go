@@ -50,8 +50,8 @@ func TestTestCardSweepMoves(t *testing.T) {
 	tc := NewTestCard(1280, 720)
 	bufA := make([]byte, 1280*720*2)
 	bufB := make([]byte, 1280*720*2)
-	tc.Fill(bufA, Caption{}, nil, fixedNow)                              // frac=0 -> x≈0
-	tc.Fill(bufB, Caption{}, nil, fixedNow.Add(1000*time.Millisecond))   // frac=0.5 -> x≈639
+	tc.Fill(bufA, Caption{}, nil, fixedNow)                            // frac=0 -> x≈0
+	tc.Fill(bufB, Caption{}, nil, fixedNow.Add(1000*time.Millisecond)) // frac=0.5 -> x≈639
 	y, _, _ := yuy2At(bufB, 2560, 640, 601)
 	if y != 255 {
 		t.Errorf("sweep at t+1s @(640,601) = Y %d, want 255", y)

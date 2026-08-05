@@ -55,10 +55,10 @@ func NewIdleFeed(cfg virtualcam.Config) (*IdleFeed, error) {
 		return nil, err
 	}
 	return &IdleFeed{
-		w:     w,
-		card:  virtualcam.NewTestCard(cfg.Width, cfg.Height),
-		fps:   time.Second / 30,
-		stop:  make(chan struct{}),
+		w:    w,
+		card: virtualcam.NewTestCard(cfg.Width, cfg.Height),
+		fps:  time.Second / 30,
+		stop: make(chan struct{}),
 	}, nil
 }
 

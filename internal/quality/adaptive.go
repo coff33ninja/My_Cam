@@ -22,7 +22,7 @@ type Step struct {
 	Width   int
 	Height  int
 	FPS     int
-	Bitrate int    // bits/sec; 0 = encoder default
+	Bitrate int // bits/sec; 0 = encoder default
 	Label   string
 }
 
@@ -45,17 +45,17 @@ type Input struct {
 
 // Config tunes thresholds and hysteresis.
 type Config struct {
-	LossDowngradePct   float64
-	LossUpgradePct     float64
-	RTTDowngradeMS     float64
-	RTTUpgradeMS       float64
-	JitterDowngradeMS  float64
-	JitterUpgradeMS    float64
-	ThermalDowngrade   string // "light" | "severe" | "shutdown"; "" = never
-	EncodeFPSRatio     float64
-	SustainSamples     int           // consecutive bad samples to step down
-	RecoverSamples     int           // consecutive good samples to step up
-	Cooldown           time.Duration // minimum time between changes
+	LossDowngradePct  float64
+	LossUpgradePct    float64
+	RTTDowngradeMS    float64
+	RTTUpgradeMS      float64
+	JitterDowngradeMS float64
+	JitterUpgradeMS   float64
+	ThermalDowngrade  string // "light" | "severe" | "shutdown"; "" = never
+	EncodeFPSRatio    float64
+	SustainSamples    int           // consecutive bad samples to step down
+	RecoverSamples    int           // consecutive good samples to step up
+	Cooldown          time.Duration // minimum time between changes
 }
 
 // DefaultConfig returns thresholds for a typical LAN/Wi-Fi/5G session.

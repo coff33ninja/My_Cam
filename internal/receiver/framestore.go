@@ -6,11 +6,11 @@ import "sync"
 // Subscribers use a single-slot channel so slow consumers always get the
 // newest frame and memory stays bounded.
 type FrameStore struct {
-	mu      sync.RWMutex
-	latest  []byte
-	subs    map[uint64]chan []byte
-	nextID  uint64
-	frames  int64
+	mu     sync.RWMutex
+	latest []byte
+	subs   map[uint64]chan []byte
+	nextID uint64
+	frames int64
 }
 
 func NewFrameStore() *FrameStore {
