@@ -213,14 +213,21 @@ Aggregated per device+config and surfaced as **⭐ recommended** / **⚠️ avoi
 
 | Tier | Backend | Status |
 | --- | --- | --- |
-| v1 | Native Media Foundation / DirectShow virtual camera | No OBS dependency. Research-heavy: filter registration, capture-device visibility, driver-signing question resolved up front |
-| fallback | Dashboard preview + LAN URL (e.g. WebRTC/HLS) | Always works |
+| v1 | Native Media Foundation / DirectShow virtual camera | No OBS dependency. Two user-mode backends: DirectShow capture-source filter + Media Foundation virtual camera (`MFCreateVirtualCamera`, Win11 22621+) |
 
-Virtual camera research tracks, resolved in Phase 0/2:
+Virtual camera research tracks (resolved at Phase 2 start, see ADR-002):
 
-1. **Backend shape:** user-mode DirectShow filter registered as a video capture source (with the whitelist/PrivateCamera approach) vs a signed kernel driver (the route DroidCam/e2eSoft take). Signed drivers cost money and time; user-mode is the default direction.
-2. **Consumer compatibility:** verify the chosen backend shows up in Discord, OBS, Teams, and Chromium.
-3. **Feed path:** a media pipeline (ffmpeg/libav or Media Foundation sink) writes frames into the virtual device. The same pipeline feeds the compositor.
+1. **Backend shape — resolved:** two user-mode backends, no kernel driver.
+   DirectShow filter registered per-user under
+   `HKCU\Software\Classes\CLSID\{CLSID_VideoInputDeviceCategory}\Instance\{clsid}`
+   (no admin); MF virtual camera via `MFCreateVirtualCamera(
+   MFVirtualCameraType_SoftwareCameraSource)` backed by a software MFT.
+   MSVC build toolchain.
+2. **Consumer compatibility — resolved (matrix in ADR-002):** OBS (win-dshow)
+   and Discord desktop enumerate DirectShow; Teams, Chromium, and the Camera
+   app enumerate Media Foundation. Both backends are required.
+3. **Feed path — resolved:** both backends consume the existing `MyCamVcam`
+   ring produced by `internal/receiver/vcamout.go`. No ffmpeg/MF sink needed.
 
 Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. The identical composite feeds the preview fallback, so one code path covers both.
 
@@ -273,6 +280,9 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 
 ### Phase 2 — Virtual camera & audio
 - [ ] "Phone Camera" appears as a selectable camera in Discord/OBS/Teams without OBS running
+  - [ ] DirectShow backend (`vcam-filter/`): appears in OBS win-dshow and Discord
+  - [ ] Media Foundation backend (`MFCreateVirtualCamera`): appears in Teams
+  - [ ] Filter/transform consumes the live `MyCamVcam` ring and shows the decoded feed
 - [ ] Mic audio streams; toggle works
 - [ ] PC webcam is enumerable as its own source; "Phone Camera" and "PC Camera" coexist
 

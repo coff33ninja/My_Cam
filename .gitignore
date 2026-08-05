@@ -9,3 +9,7 @@ mycam.db
 mycam.db-shm
 mycam.db-wal
 E
+vcam-filter/*.obj
+vcam-filter/*.lib
+vcam-filter/*.exp
+vcam-filter/build/

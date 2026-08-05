@@ -53,7 +53,7 @@ typedef struct MyCamVcmHeader {
     uint32_t slot_count;   // MYCAM_VCM_SLOTS
     uint32_t fourcc;       // MYCAM_VCM_FOURCC_YUY2
     uint64_t producer_seq; // last committed write index
-    uint64_t last_write_ms;// producer GetTickCount64() at last commit (watchdog)
+    uint64_t last_write_ms;// producer system epoch ms (UnixMilli) at last commit (watchdog)
     uint8_t  reserved[MYCAM_VCM_HEADER_SIZE - 56];
 } MyCamVcmHeader;
 

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-08-05
+- Updated: 2026-08-05 (Phase 2 research tracks resolved — §"Phase 2 resolution")
 
 ## Context
 
@@ -23,6 +24,49 @@ v1 uses a native Windows virtual camera: register a device that consumes frames 
 - Compatibility with each target consumer (Discord/OBS/Teams/Chromium) must be verified on hardware.
 - Windows-only interop lives in an isolated package so the rest of the codebase stays platform-neutral.
 
+## Phase 2 resolution (2026-08-05)
+
+The SPEC §8 research tracks are now resolved. Both backends are user-mode;
+no kernel driver. Build toolchain is MSVC (VS2022 Community 14.44, Windows
+SDK 10.0.26100) — the reference compiler for DirectShow/MF.
+
+### Track 1 — Backend shape
+
+Two complementary user-mode devices, because the target consumers split
+across the two Windows capture APIs:
+
+1. **DirectShow capture-source filter** (`vcam-filter/`), registered per-user
+   (no admin) as a video capture device under
+   `HKCU\Software\Classes\CLSID\{CLSID_VideoInputDeviceCategory}\Instance\{clsid}`.
+   Visible to DirectShow consumers (SPEC track 2 below).
+2. **Media Foundation virtual camera** via `MFCreateVirtualCamera(
+   MFVirtualCameraType_SoftwareCameraSource, ...)` (Windows 11 22H2 build
+   22621+; dev machine 26200 qualifies). Visible to Media Foundation
+   consumers. The camera's CLSID resolves to a software MFT that reads the
+   same ring.
+
+### Track 2 — Consumer compatibility (measured/verified where possible)
+
+| Consumer | Capture API | Backend that appears |
+| --- | --- | --- |
+| OBS Studio (win-dshow, 32.x on dev box) | DirectShow | DirectShow filter |
+| Discord desktop | DirectShow | DirectShow filter |
+| Microsoft Teams | Media Foundation | MF virtual camera |
+| Chromium / Edge `getUserMedia` | Media Foundation | MF virtual camera |
+| Windows "Camera" app | Media Foundation | MF virtual camera |
+
+DirectShow-only virtual cameras (e.g. the OBS virtual cam) do NOT appear in
+MF consumers (Teams, Camera app). Hence both backends are required for the
+SPEC Phase 2 acceptance criterion (Discord/OBS/Teams).
+
+### Track 3 — Feed path
+
+Already resolved by the ring transport: `internal/receiver/vcamout.go`
+produces YUY2 frames into the `MyCamVcam` named file mapping (§5 contract in
+`internal/virtualcam/vcam_ring.h`), and both native backends consume it. No
+ffmpeg/MF sink required.
+
 ## Cross-references
 
 - SPEC §8, §12 Phase 2, §14.2
+- SPEC §8 research tracks 1–3 are resolved; status updated there
