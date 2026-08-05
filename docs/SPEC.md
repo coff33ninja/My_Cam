@@ -89,7 +89,9 @@ The product is camera-first. It does one thing and does it well.
 ## 5. Transport & protocol
 
 - **Transport:** WebRTC (DTLS-SRTP). Chosen for hardware encoding, adaptive bitrate, congestion control, audio, encryption, and future NAT traversal.
-- **Video:** H.264 baseline→high (universal). H.265 negotiated only when both ends confirm support. Bitrate adapts via WebRTC congestion control; a manual quality preset caps the upper bound.
+- **Video:** H.264 baseline→high (universal). H.265 negotiated only when both ends confirm support. The receiver accepts high-resolution sources (1080p, 2K, 4K) and downscales to the session's output target (720p30 by default; configurable) — high-res input is decoded, then scaled by the `scale,pad,fps` filter. Bitrate adapts via WebRTC congestion control; a manual quality preset caps the source's upper bound. Degradation is feedback-driven and downward on the **source** — bitrate first, then resolution/fps steps (4K → 1080p → 720p). The output target stays fixed for the session.
+
+- **Transport:** any network adapter the OS exposes. The pair never assumes the link type — Ethernet, Wi-Fi 5/6/6E, 5G (tethering or standalone), VPN tunnels, IPN — because the same link can change (Ethernet ↔ Wi-Fi ↔ VPN) while streaming. The actual capacity comes from measured throughput/RTT/loss/jitter (WebRTC congestion control + telemetry), not from the adapter's nominal link speed.
 - **Audio:** Opus mic stream, optional (default off).
 - **Control:** a dedicated RTCDataChannel. All messages are JSON.
 
@@ -124,7 +126,8 @@ The product is camera-first. It does one thing and does it well.
 
 - Lost media connection → exponential backoff reconnect to the signaling server; the stream restarts automatically. Live stream = always drop old frames, never buffer.
 - Phone screen off / app backgrounded → foreground service holds the camera and stream.
-- Thermal throttling (from `telemetry`) → receiver automatically downgrades to the next-lower quality preset and notifies the user.
+- Thermal throttling (from `telemetry`) → receiver automatically downgrades the **source** to the next-lower quality preset and notifies the user.
+- Congestion / packet loss / high latency → same downgrade path on the source: bitrate, then resolution/fps steps (4K → 1080p → 720p). The output target stays fixed for the session; quality only drops when hardware or network actually degrades.
 - Multiple phones → each gets its own peer, its own virtual camera, and its own controls.
 
 ## 7. Capability engine
@@ -160,9 +163,24 @@ The PC picks the best configuration for the whole pipeline, not just the phone:
 phone_capabilities ∩ pc_decode_capabilities ∩ network_budget
 ```
 
-- Phone 4K + PC has HW H.265 decode + Wi-Fi 6 → recommend 4K30 H.265.
-- Phone 4K + old PC CPU + Wi-Fi 5 → recommend 1080p60 H.264.
-- Unknown device → conservative default (1080p30 H.264), then probe upward.
+The intersection has **no artificial resolution ceiling** — the source runs at
+the highest config the phone, network, and PC decode budget allow (up to the
+phone's maximum, typically 4K). The PC downscales the received stream to the
+session's output target; it never forces the phone down just to fit. The
+network budget is **measured, not assumed from the adapter** (a gigabit
+Ethernet link and a 5G tether each report their own real throughput/loss via
+congestion control + telemetry):
+
+- Phone capable of 4K60 + healthy network + PC decode headroom → recommend **4K30 H.265**, downscaled to the output target.
+- Phone 4K30 + Wi-Fi 6/5G + decodable PC → recommend **4K30 or 1080p60 H.264/H.265**, chosen from measured budget.
+- Phone 1080p30 + constrained budget (poor signal, tunnel overhead) → recommend **1080p30 H.264**, then let telemetry drive downward if needed.
+- Unknown device → conservative default **720p30 H.264**, then probe upward as far as hardware and network sustain.
+
+Sustain-first, downgrade-last: both ends run whatever quality is configured for
+as long as hardware and network hold; quality is lowered **only** on actual
+degradation — congestion, loss, latency, or thermal — via the source
+steps (4K → 1080p → 720p), bitrate first. The output target stays fixed for the
+session.
 
 ### 7.3 Profile store
 
@@ -208,7 +226,9 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 ## 10. Constraints
 
 - **Latency:** typical end-to-end < 200 ms on a healthy LAN; acceptable < 400 ms. Live-stream semantics (always drop, never buffer).
-- **Multi-source:** the PC handles several simultaneous peers without the UI choking (target: 2 phone + 1 webcam on a mid-range PC).
+- **Quality:** sustain-first, downgrade-last. The source runs at the highest config the phone/camera, network, and PC decode budget allow — up to 4K for modern phones and high-bitrate IP cameras. The PC downscales to the session's output target (720p30 default). Quality drops only on actual hardware/network degradation (bitrate → resolution/fps steps); no artificial input ceiling. (ADR-003)
+- **Network:** works over any adapter — Ethernet, Wi-Fi 5/6/6E, 5G cellular (tether/standalone), VPN tunnels, IPN. Budget is measured in real time, never assumed from the adapter type or nominal link speed.
+- **Multi-source:** the PC handles several simultaneous peers without the UI choking (target: 2 phone + 1 webcam on the dev machine, an 8-core/16-thread Ryzen with gigabit Ethernet + Wi-Fi 6).
 - **Battery:** quality presets should exist for battery-conscious streaming; app surfaces battery + temperature.
 - **Codec:** H.264 must work on essentially any Android device; H.265 is a bonus.
 - **Windows 10/11** for the PC companion.
@@ -218,7 +238,10 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 | Case | Behavior |
 | --- | --- |
 | Wi-Fi drops mid-stream | Auto-reconnect with backoff; live feed resumes |
-| Weak 5 GHz / flaky router | Quality auto-downgrades; USB fallback noted as a future transport |
+| Adapter switch (Ethernet ↔ Wi-Fi ↔ VPN) mid-stream | Congestion control re-measures the new budget; source steps down only if the new link requires it |
+| Weak 5 GHz / flaky router | Quality auto-downgrades on measured loss; USB fallback noted as a future transport |
+| 5G tethering / cellular | Sustains high quality on good signal; steps down on loss/jitter, recovers on improvement |
+| VPN / IPN overhead | Treated as measured budget reduction; tunnel reconnects trigger the same backoff |
 | Phone locks screen | Foreground service keeps camera + stream alive |
 | Thermal throttle | Automatic downgrade + user notification |
 | No OBS installed | Preview + URL fallback; virtual camera disabled with a clear message |
@@ -233,6 +256,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 - [ ] Phone app scans PC QR, streams rear camera over LAN; PC dashboard shows live preview
 - [ ] Latency on a healthy Wi-Fi LAN is typically under 200 ms
 - [ ] Front/rear switch, torch, and quality preset changes work via the control channel while streaming
+- [ ] Phone app streams at the negotiated quality (up to 4K on capable hardware/network); the PC sustains it and only downgrades the source when congestion/loss/thermal/hardware feedback demands it
 - [ ] Disconnect (app killed, Wi-Fi off) and reconnect behaves correctly
 - [x] Capability report is exchanged and the device profile is persisted to SQLite
 
@@ -268,6 +292,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 1. **PC companion stack:** Go + Pion WebRTC, single binary, built-in web dashboard served by the same process. (ADR-001)
 2. **Virtual camera v1:** native Media Foundation / DirectShow, no OBS dependency. (ADR-002)
 3. **Composite backend:** ffmpeg `filter_complex` → virtual camera / preview.
+4. **High-res sources, downscaled output:** no input ceiling — the receiver accepts 1080p/2K/4K and IP-camera feeds and downscales to the session's output target; degradation is feedback-driven and downward on the source only. (ADR-003)
 
 ### To confirm at implementation
 

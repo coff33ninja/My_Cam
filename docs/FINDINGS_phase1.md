@@ -2,11 +2,16 @@
 
 Date: 2026-08-05. All timings live on the Ryzen 7 2700X test machine.
 
-## Status
-The live pipeline **runs** but is unusable: first frame to the vcam ring takes
-**~6.7s**, sustained throughput is **~2.6fps**. This is now fully reproduced in
-the harness and the cause is identified below. No fix is deployed yet; Phase 2
-targets the ffmpeg1 stall.
+## Status — RESOLVED
+The 6.7s first-frame / 2.6fps stall was traced to a sender-side pacing bug
+(per-slice `WriteSample` + sleep instead of per-frame), not the receiver.
+Fixed by flushing once per frame (`first_mb_in_slice == 0` detection) in
+`cmd/mycam-sender/main.go`. Verified live: first frame to the vcam ring
+**~616ms**, sustained **~29fps**. Remaining work: first-frame latency headroom
+(harness control achieves 156ms when all data is buffered; live is bounded by
+the h264 demuxer's ~350KB accumulation threshold and the 0–100ms feed-shim
+tick) and a real-phone/Wi-Fi validation. See the repro notes below for the
+historical findings that led here.
 
 ## Pipeline (all stages, flow-controlled back to the source)
 ```
@@ -47,21 +52,23 @@ entire chain**. The slowest consumer is ffmpeg1.
 - `Reinit context`/filter-graph re-init is NOT happening repeatedly (the
   rotating decoder contexts are just the 16 frame threads).
 
-### 5. ROOT CAUSE: ffmpeg1 stalls on a 30fps-paced thin stream
-Reproduced in the harness (`tmp/pacedtest`), which can now pace its input like
-the real sender (arg 2 = pace ms, arg 3 = shim period ms, arg 4 = stderr log):
-- **Flood input** (producer at max speed, 100ms shim): first frame **160ms**.
-- **30fps-paced input** (33ms/frame, 100ms shim): first frame **5.03s**,
-  frame 10 at 7.53s — the live behavior, exactly.
-- Paced + 500ms shim: first frame **6.5s** (worse; bigger first burst helps
-  nothing, so it is NOT a burst-size problem).
-- Paced + `-fflags nobuffer -flags low_delay -framerate 30` (ld mode): **no
-  first frame within 90s** (much worse).
+### 5. TRUE ROOT CAUSE: sender paced per-slice, not per-frame
+The sender's `WriteSample` + `time.Sleep(frameDur)` ran once per **slice NAL**
+(~11 slices/frame), so each frame took ~11×33ms ≈ 363ms → **~2.7fps** — the
+same as the harness's "30fps-paced" repro (5.03s first frame) because the
+harness fed thin data at that effective rate. Fixed in
+`cmd/mycam-sender/main.go` (flush + sleep only on `first_mb_in_slice == 0`).
 
-Interpretation: ffmpeg1's h264 demuxer has a fixed ~5s warm-up on a continuous,
-duration-less, thin pipe stream regardless of burst shaping. Suspects for Phase 2:
-timestamp/duration estimation on the endless pipe (demuxer guessed `25 fps,
-60 tbr`), or demuxer segment re-lock at SPS/PPS/IDR boundaries.
+Remaining receiver-side effect (not the stall): ffmpeg1's h264 demuxer buffers
+~350KB before first output on a chunked pipe, so first-frame latency scales with
+feed rate (616ms at ~1MB/s, ~1.1s at ~280KB/s). The 156ms harness control only
+holds when all data is available at once. Candidate mitigations (uncommitted):
+reduce the 0–100ms feed-shim tick, or a sender-side startup burst.
+
+### 5b. Historical note
+Earlier harness runs labeled "30fps-paced input → 5.03s" actually reproduced
+the *buggy sender's* effective rate, not a 30fps stream. With per-frame pacing
+the same harness shim control returns ~154–160ms.
 
 ## Ruled out
 - CPU contention (machine idle; harness fast on flood while live stack runs).
