@@ -89,6 +89,54 @@ private:
 
 #define CHECKHR(expr) do { HRESULT _hr = (expr); if (FAILED(_hr)) return _hr; } while (0)
 
+// Lightweight file trace for diagnosing FrameServer in-process activation.
+// FrameServer hosts this DLL as NT AUTHORITY\LocalService (session 0), so a
+// plain DebugView/OutputDebugString capture is invisible; this appends to a log
+// file instead. Default location is the host process's temp directory (for
+// FrameServer: C:\Windows\ServiceProfiles\LocalService\AppData\Local\Temp),
+// overridable via the MYCAM_MF_TRACE environment variable.
+static void MFTrace(const wchar_t *fmt, ...) {
+    wchar_t path[MAX_PATH];
+    wchar_t pathBuf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"MYCAM_MF_TRACE", pathBuf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        n = GetTempPathW(MAX_PATH, path);
+        if (n == 0 || n >= MAX_PATH) return;
+        wcscat_s(path, L"mycam-vcam-mf.log");
+    } else {
+        wcscpy_s(path, pathBuf);
+    }
+
+    wchar_t msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vswprintf_s(msg, 1024, fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t line[1200];
+    swprintf_s(line, L"[%02u:%02u:%02u.%03u pid=%u tid=%u] %s\r\n",
+               st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+               GetCurrentProcessId(), GetCurrentThreadId(), msg);
+
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD cb = static_cast<DWORD>(wcslen(line)) * sizeof(wchar_t);
+    DWORD written = 0;
+    WriteFile(h, line, cb, &written, nullptr);
+    CloseHandle(h);
+}
+
+static void MFTraceGuid(const char *what, REFGUID g) {
+    wchar_t s[40];
+    if (StringFromGUID2(g, s, 40) != 0) {
+        MFTrace(L"%hs = %s", what, s);
+    }
+}
+
 // Fills a buffer with YUY2 black (Y=0x00 Cb=0x80 Y=0x00 Cr=0x80, vcam_ring.h).
 static void FillBlack(BYTE *pData, DWORD cbData) {
     DWORD i = 0;
@@ -385,6 +433,7 @@ HRESULT MyCamMediaStream::_CreateMediaType(IMFMediaType **ppType) {
         CHECKHR(MFSetAttributeRatio(mt, MF_MT_FRAME_RATE, m_fps, 1));
         CHECKHR(mt->SetUINT32(MF_MT_AVG_BITRATE, m_width * m_height * 2 * 8 * m_fps));
         CHECKHR(MFSetAttributeRatio(mt, MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
+        MFTrace(L"_CreateMediaType: YUY2 %ux%u@%u fps", m_width, m_height, m_fps);
         *ppType = mt;
         return S_OK;
     } while (false);
@@ -444,6 +493,8 @@ HRESULT MyCamMediaStream::Initialize() {
     }
 
     m_spMediaType = mt;  // keep a reference for sample pacing/geometry
+    MFTrace(L"MyCamMediaStream::Initialize: %ux%u@%u frameBytes=%u ring=%d",
+            m_width, m_height, m_fps, m_frameBytes, m_ring.valid() ? 1 : 0);
     return S_OK;
 }
 
@@ -537,14 +588,20 @@ STDMETHODIMP MyCamMediaStream::RequestSample(IUnknown *pToken) {
     CHECKHR(_CheckShutdown());
 
     if (m_streamState != MF_STREAM_STATE_RUNNING) {
+        MFTrace(L"RequestSample: REJECTED state=%d (not running)", static_cast<int>(m_streamState));
         return MF_E_INVALIDREQUEST;
     }
     if (m_spSampleAllocator == nullptr) {
+        MFTrace(L"RequestSample: REJECTED no allocator");
         return E_POINTER;  // allocator not set (FrameServer has not called SetDefaultAllocator)
     }
 
     IMFSample *pSample = nullptr;
-    CHECKHR(m_spSampleAllocator->AllocateSample(&pSample));
+    HRESULT hrAlloc = m_spSampleAllocator->AllocateSample(&pSample);
+    if (FAILED(hrAlloc)) {
+        MFTrace(L"RequestSample: AllocateSample failed hr=0x%08lX", static_cast<unsigned long>(hrAlloc));
+        return hrAlloc;
+    }
 
     HRESULT hr = S_OK;
     do {
@@ -575,6 +632,7 @@ STDMETHODIMP MyCamMediaStream::RequestSample(IUnknown *pToken) {
             CHECKHR(pSample->SetUnknown(MFSampleExtension_Token, pToken));
         }
         hr = m_spEventQueue->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, pSample);
+        MFTrace(L"RequestSample: queued MEMediaSample hr=0x%08lX", static_cast<unsigned long>(hr));
     } while (false);
 
     pSample->Release();
@@ -619,6 +677,17 @@ STDMETHODIMP MyCamMediaStream::GetStreamState(MF_STREAM_STATE *pState) {
 HRESULT MyCamMediaStream::Start(IMFMediaType *pMediaType) {
     AutoLock lock(&m_lock);
     if (pMediaType == nullptr) return E_INVALIDARG;
+
+    GUID subtype = GUID_NULL;
+    UINT32 w = 0, h = 0, fps = 0;
+    if (pMediaType != nullptr) {
+        pMediaType->GetGUID(MF_MT_SUBTYPE, &subtype);
+        MFGetAttributeSize(pMediaType, MF_MT_FRAME_SIZE, &w, &h);
+        MFGetAttributeRatio(pMediaType, MF_MT_FRAME_RATE, &fps, nullptr);
+    }
+    wchar_t sub[40];
+    StringFromGUID2(subtype, sub, 40);
+    MFTrace(L"Stream::Start: subtype=%s size=%ux%u fps=%u", sub, w, h, fps);
 
     if (m_spMediaType == nullptr && pMediaType != nullptr) {
         m_spMediaType = pMediaType;
@@ -798,10 +867,13 @@ MyCamMediaStream *MyCamMediaSource::_GetStreamById(DWORD dwStreamId) {
 
 HRESULT MyCamMediaSource::Initialize(IMFAttributes *pActivateAttributes) {
     AutoLock lock(&m_lock);
+    MFTrace(L"MyCamMediaSource::Initialize entered");
     if (m_initialized) return MF_E_ALREADY_INITIALIZED;
 
     CHECKHR(MFCreateEventQueue(&m_spEventQueue));
-    CHECKHR(_CreateSourceAttributes(pActivateAttributes));
+    HRESULT hr = _CreateSourceAttributes(pActivateAttributes);
+    MFTrace(L"Initialize: _CreateSourceAttributes hr=0x%08lX", static_cast<unsigned long>(hr));
+    CHECKHR(hr);
 
     m_stream = new MyCamMediaStream(this, 0);
     if (m_stream == nullptr) {
@@ -812,10 +884,13 @@ HRESULT MyCamMediaSource::Initialize(IMFAttributes *pActivateAttributes) {
     }
     m_stream->AddRef();  // source owns one reference; stream holds a back-ref too
     CHECKHR(m_stream->Initialize());
-    CHECKHR(_CreatePresentationDescriptor());
+    hr = _CreatePresentationDescriptor();
+    MFTrace(L"Initialize: _CreatePresentationDescriptor hr=0x%08lX", static_cast<unsigned long>(hr));
+    CHECKHR(hr);
 
     m_state = SrcStopped;
     m_initialized = TRUE;
+    MFTrace(L"MyCamMediaSource::Initialize done");
     return S_OK;
 }
 
@@ -936,6 +1011,7 @@ STDMETHODIMP MyCamMediaSource::Start(IMFPresentationDescriptor *pPD,
                 }
                 CHECKHR(m_spEventQueue->QueueEventParamUnk(
                     MENewStream, GUID_NULL, S_OK, static_cast<IMFMediaStream2 *>(stream)));
+                MFTrace(L"Source::Start: starting stream id=%u", sid);
                 CHECKHR(stream->Start(mt));
                 if (mt != nullptr) mt->Release();
             }
@@ -998,6 +1074,8 @@ STDMETHODIMP MyCamMediaSource::SetD3DManager(IUnknown *pManager) {
 
 // IMFGetService
 STDMETHODIMP MyCamMediaSource::GetService(REFGUID guidService, REFIID riid, LPVOID *ppvObject) {
+    MFTraceGuid("GetService service", guidService);
+    MFTraceGuid("GetService riid", riid);
     UNREFERENCED_PARAMETER(guidService);
     UNREFERENCED_PARAMETER(riid);
     if (ppvObject != nullptr) *ppvObject = nullptr;
@@ -1045,6 +1123,7 @@ STDMETHODIMP MyCamMediaSource::SetDefaultAllocator(DWORD dwOutputStreamID, IUnkn
     CHECKHR(_CheckShutdown());
     MyCamMediaStream *stream = _GetStreamById(dwOutputStreamID);
     if (stream == nullptr) return MF_E_NOT_FOUND;
+    MFTrace(L"SetDefaultAllocator: stream=%u allocator=%p", dwOutputStreamID, pAllocator);
 
     IMFVideoSampleAllocator *allocator = nullptr;
     if (pAllocator != nullptr) {
@@ -1109,10 +1188,12 @@ HRESULT MyCamMediaSourceActivate::Initialize() {
 STDMETHODIMP MyCamMediaSourceActivate::ActivateObject(REFIID riid, void **ppv) {
     if (ppv == nullptr) return E_POINTER;
     *ppv = nullptr;
+    MFTraceGuid("ActivateObject riid", riid);
 
     MyCamMediaSource *pSource = new MyCamMediaSource();
     if (pSource == nullptr) return E_OUTOFMEMORY;
     HRESULT hr = pSource->Initialize(m_spAttributes);
+    MFTrace(L"ActivateObject: source Initialize hr=0x%08lX", static_cast<unsigned long>(hr));
     if (FAILED(hr)) {
         pSource->Release();
         return hr;
@@ -1301,7 +1382,9 @@ public:
         MyCamMediaSourceActivate *activate = new MyCamMediaSourceActivate();
         if (activate == nullptr) return E_OUTOFMEMORY;
         HRESULT hr = activate->Initialize();
+        MFTrace(L"CreateInstance: Initialize hr=0x%08lX", static_cast<unsigned long>(hr));
         if (SUCCEEDED(hr)) hr = activate->QueryInterface(riid, ppv);
+        MFTrace(L"CreateInstance: QI hr=0x%08lX", static_cast<unsigned long>(hr));
         activate->Release();
         return hr;
     }
@@ -1314,6 +1397,7 @@ private:
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void **ppv) {
     if (ppv == nullptr) return E_POINTER;
     *ppv = nullptr;
+    MFTrace(L"DllGetClassObject entered, tid=%u", GetCurrentThreadId());
     if (rclsid != CLSID_MyCamCameraMF) return CLASS_E_CLASSNOTAVAILABLE;
 
     MyCamClassFactory *factory = new MyCamClassFactory();
