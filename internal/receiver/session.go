@@ -8,8 +8,10 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/mycam/mycam/internal/control"
+	"github.com/mycam/mycam/internal/quality"
 	"github.com/mycam/mycam/internal/virtualcam"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
@@ -62,6 +64,12 @@ type Session struct {
 	// to persist profiles.
 	onReport func(*control.CapabilityReport)
 
+	// q is the adaptive source-quality controller (SPEC §6, ADR-003). It
+	// starts conservative until the capability report arrives.
+	q *quality.Controller
+
+	quit chan struct{}
+
 	Stats Stats
 }
 
@@ -81,7 +89,12 @@ func newSession(id string, m *Manager) (*Session, error) {
 		frames:  NewFrameStore(),
 		dep:     &codecs.H264Packet{},
 		vcam:    vcam,
+		quit:    make(chan struct{}),
 	}
+	if q, err := quality.NewController(defaultLadder(), 0, quality.DefaultConfig()); err == nil {
+		s.q = q
+	}
+	go s.qualityLoop()
 
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		s.Stats.State = st.String()
@@ -178,6 +191,7 @@ func newSession(id string, m *Manager) (*Session, error) {
 		}
 		s.mu.Lock()
 		s.control = newControlChannel(dc, func(r *control.CapabilityReport) {
+			s.setLadderFromReport(r)
 			s.mu.Lock()
 			s.report = r
 			hook := s.onReport
@@ -185,6 +199,11 @@ func newSession(id string, m *Manager) (*Session, error) {
 			if hook != nil {
 				hook(r)
 			}
+		}, func(t *control.Telemetry) {
+			s.feedQuality(quality.Input{
+				ThermalState: t.ThermalState,
+				EncodeFPS:    t.EncodeFPS,
+			})
 		})
 		ch := s.control
 		s.mu.Unlock()
@@ -297,6 +316,114 @@ func (s *Session) sendCandidate(raw json.RawMessage) {
 	s.sendIce(raw)
 }
 
+// defaultLadder is a conservative pre-report ladder. The real ladder is built
+// from the phone's capability report as soon as one arrives.
+func defaultLadder() []quality.Step {
+	return []quality.Step{
+		{Width: 1280, Height: 720, FPS: 30, Bitrate: 4000000, Label: "720p30"},
+		{Width: 960, Height: 540, FPS: 30, Bitrate: 2000000, Label: "540p30"},
+	}
+}
+
+// setLadderFromReport builds the source-quality ladder from the first camera
+// of a capability report and replaces the session's controller (sustain-first:
+// start at the top of the ladder). The output target (vcam) is unchanged.
+func (s *Session) setLadderFromReport(r *control.CapabilityReport) {
+	if r == nil || len(r.Cameras) == 0 {
+		return
+	}
+	cam := r.Cameras[0]
+	sizes := make([]quality.Size, 0, len(cam.Sizes))
+	for _, sz := range cam.Sizes {
+		if len(sz) != 3 {
+			continue
+		}
+		sizes = append(sizes, quality.Size{Width: sz[0], Height: sz[1], FPS: sz[2]})
+	}
+	ladder := quality.BuildLadder(sizes)
+	if len(ladder) == 0 {
+		return
+	}
+	q, err := quality.NewController(ladder, 0, quality.DefaultConfig())
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.q = q
+	s.mu.Unlock()
+	log.Printf("session %s: quality ladder rebuilt (%d steps), top %s", s.ID, len(ladder), ladder[0].Label)
+}
+
+// feedQuality runs one sample through the adaptive controller and applies a
+// downgrade/upgrade decision by sending a set_quality command to the phone.
+func (s *Session) feedQuality(in quality.Input) {
+	s.mu.Lock()
+	q := s.q
+	s.mu.Unlock()
+	if q == nil {
+		return
+	}
+	dec := q.Evaluate(in)
+	if dec.Action == quality.ActionHold {
+		return
+	}
+	step := q.Current()
+	log.Printf("session %s: quality %s -> %s (step %d): %s",
+		s.ID, dec.Action, step.Label, dec.Index, dec.Reason)
+	params, err := json.Marshal(control.SetQuality{
+		Width: step.Width, Height: step.Height, FPS: step.FPS, Bitrate: step.Bitrate,
+	})
+	if err != nil {
+		return
+	}
+	if err := s.SendCommand(control.Msg{Type: control.TypeSetQuality, Params: params}); err != nil {
+		log.Printf("session %s: quality command: %v", s.ID, err)
+	}
+}
+
+// qualityLoop polls WebRTC stats and feeds the adaptive controller so
+// sustained network degradation triggers a source downgrade (SPEC §6).
+func (s *Session) qualityLoop() {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.quit:
+			return
+		case <-t.C:
+			s.feedQuality(statsInput(s.pc.GetStats()))
+		}
+	}
+}
+
+// statsInput converts a WebRTC stats report into a quality.Input: RTT from the
+// best succeeded candidate pair, loss/jitter from the inbound video stream.
+func statsInput(report webrtc.StatsReport) quality.Input {
+	var in quality.Input
+	var bestRTT float64
+	for _, st := range report {
+		switch v := st.(type) {
+		case *webrtc.InboundRTPStreamStats:
+			if v.Kind != "video" {
+				continue
+			}
+			total := uint64(v.PacketsReceived) + uint64(v.PacketsLost)
+			if total > 0 {
+				in.LossPct = 100 * float64(v.PacketsLost) / float64(total)
+			}
+			in.JitterMS = v.Jitter * 1000
+		case *webrtc.ICECandidatePairStats:
+			if v.State == webrtc.StatsICECandidatePairStateSucceeded &&
+				v.CurrentRoundTripTime > 0 &&
+				(bestRTT == 0 || v.CurrentRoundTripTime < bestRTT) {
+				bestRTT = v.CurrentRoundTripTime
+			}
+		}
+	}
+	in.RTTMS = bestRTT * 1000
+	return in
+}
+
 // Close tears down the peer connection, the decoder, and the manager entry.
 func (s *Session) Close() {
 	s.mu.Lock()
@@ -307,6 +434,8 @@ func (s *Session) Close() {
 	s.closed = true
 	dec := s.decoder
 	s.mu.Unlock()
+
+	close(s.quit)
 
 	if dec != nil {
 		dec.Close()

@@ -1,0 +1,263 @@
+package quality
+
+import (
+	"testing"
+	"time"
+)
+
+var testLadder = []Step{
+	{3840, 2160, 30, 24000000, "4K30"},
+	{1920, 1080, 30, 8000000, "1080p30"},
+	{1280, 720, 30, 4000000, "720p30"},
+}
+
+func healthy() Input {
+	return Input{RTTMS: 10, LossPct: 0, JitterMS: 5, ThermalState: "nominal", EncodeFPS: 30}
+}
+
+func sickLoss() Input {
+	return Input{RTTMS: 10, LossPct: 8, JitterMS: 5, ThermalState: "nominal", EncodeFPS: 30}
+}
+
+// newTest returns a controller whose default config uses immediate changes
+// (zero cooldown) so sustain counting is the only gate.
+func newTest(ladder []Step, ceiling int) *Controller {
+	cfg := DefaultConfig()
+	cfg.Cooldown = 0
+	c, err := NewController(ladder, ceiling, cfg)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+func TestHoldAtCeilingWhileHealthy(t *testing.T) {
+	c := newTest(testLadder, 0) // ceiling = 4K
+	for i := 0; i < 100; i++ {
+		if d := c.Evaluate(healthy()); d.Action != ActionHold {
+			t.Fatalf("sample %d: action=%s want hold (reason %q)", i, d.Action, d.Reason)
+		}
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestDowngradeAfterSustainedLoss(t *testing.T) {
+	c := newTest(testLadder, 0)
+	for i := 0; i < 4; i++ { // one short of sustain
+		c.Evaluate(sickLoss())
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("downgraded too early: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+	d := c.Evaluate(sickLoss()) // 5th bad sample
+	if d.Action != ActionDowngrade {
+		t.Fatalf("action=%s want downgrade (reason %q)", d.Action, d.Reason)
+	}
+	if d.Index != 1 || c.CurrentIndex() != 1 {
+		t.Fatalf("Index=%d CurrentIndex=%d want 1", d.Index, c.CurrentIndex())
+	}
+}
+
+func TestNoDowngradeOnTransientBlip(t *testing.T) {
+	c := newTest(testLadder, 0)
+	c.Evaluate(sickLoss()) // one bad sample
+	for i := 0; i < 20; i++ {
+		c.Evaluate(healthy())
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("transient blip caused downgrade: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestRecoveryUpgradeNotAboveCeiling(t *testing.T) {
+	c := newTest(testLadder, 1) // ceiling = 1080p
+	for i := 0; i < 5; i++ {
+		c.Evaluate(sickLoss())
+	}
+	if c.CurrentIndex() != 2 {
+		t.Fatalf("after degrade CurrentIndex=%d want 2", c.CurrentIndex())
+	}
+	for i := 0; i < 5; i++ {
+		d := c.Evaluate(healthy())
+		if i < 4 && d.Action != ActionHold {
+			t.Fatalf("upgraded too early on sample %d: %s", i, d.Action)
+		}
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("after recover CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	for i := 0; i < 20; i++ { // must never climb above ceiling
+		if d := c.Evaluate(healthy()); d.Action == ActionUpgrade {
+			t.Fatalf("upgraded above ceiling: %d", d.Index)
+		}
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("climbed above ceiling: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+}
+
+func TestThermalSevereDowngrade(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.ThermalState = "severe"
+	for i := 0; i < 5; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("thermal severe did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+}
+
+func TestThermalLightDoesNotDowngrade(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.ThermalState = "light"
+	for i := 0; i < 20; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("thermal light downgraded: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestBitrateFirstLadderOrdering(t *testing.T) {
+	ladder := []Step{
+		{3840, 2160, 30, 24000000, "4K@24M"},
+		{3840, 2160, 30, 12000000, "4K@12M"},
+		{1920, 1080, 30, 8000000, "1080p@8M"},
+		{1280, 720, 30, 4000000, "720p@4M"},
+	}
+	c := newTest(ladder, 0)
+	for step := 1; step <= 3; step++ {
+		for i := 0; i < 5; i++ {
+			c.Evaluate(sickLoss())
+		}
+		if c.CurrentIndex() != step {
+			t.Fatalf("after step %d CurrentIndex=%d want %d", step, c.CurrentIndex(), step)
+		}
+	}
+	for i := 0; i < 10; i++ { // floor: cannot go below last step
+		c.Evaluate(sickLoss())
+	}
+	if c.CurrentIndex() != 3 {
+		t.Fatalf("floor not honored: CurrentIndex=%d want 3", c.CurrentIndex())
+	}
+}
+
+func TestEncodeFPSCollapseDowngrade(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.EncodeFPS = 10 // target 30, threshold 0.8*30 = 24
+	for i := 0; i < 5; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("encode fps collapse did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+}
+
+func TestHysteresisBandNoFlap(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.LossPct = 1.2 // between upgrade(0.5) and downgrade(2.0)
+	for i := 0; i < 100; i++ {
+		if d := c.Evaluate(in); d.Action != ActionHold {
+			t.Fatalf("hysteresis band flapped on sample %d: %s", i, d.Action)
+		}
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("hysteresis band changed state: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestCooldownGatesChanges(t *testing.T) {
+	c := newTest(testLadder, 0)
+	c.cfg.Cooldown = time.Second
+	t0 := time.Unix(0, 0)
+	c.now = func() time.Time { return t0 }
+
+	for i := 0; i < 5; i++ {
+		c.Evaluate(sickLoss()) // first downgrade at t0
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("first downgrade blocked: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	for i := 0; i < 10; i++ {
+		c.Evaluate(sickLoss()) // still at t0, inside cooldown
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("cooldown not honored: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	c.now = func() time.Time { return t0.Add(2 * time.Second) }
+	for i := 0; i < 5; i++ {
+		c.Evaluate(sickLoss())
+	}
+	if c.CurrentIndex() != 2 {
+		t.Fatalf("change after cooldown blocked: CurrentIndex=%d want 2", c.CurrentIndex())
+	}
+}
+
+func TestSingleStepLadderNeverDegrades(t *testing.T) {
+	c := newTest([]Step{{1280, 720, 30, 4000000, "720p30"}}, 0)
+	for i := 0; i < 50; i++ {
+		if d := c.Evaluate(sickLoss()); d.Action != ActionHold {
+			t.Fatalf("single-step ladder degraded: %s", d.Action)
+		}
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestNewControllerEmptyLadder(t *testing.T) {
+	if _, err := NewController(nil, 0, DefaultConfig()); err == nil {
+		t.Fatal("expected error for empty ladder")
+	}
+}
+
+func TestCeilingClamped(t *testing.T) {
+	c, err := NewController(testLadder, 99, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Ceiling() != len(testLadder)-1 {
+		t.Fatalf("Ceiling=%d want %d", c.Ceiling(), len(testLadder)-1)
+	}
+}
+
+func TestBuildLadderOrderingAndBitrateFirst(t *testing.T) {
+	sizes := []Size{
+		{3840, 2160, 30},
+		{1920, 1080, 60},
+		{1920, 1080, 30},
+		{1280, 720, 30},
+		{1920, 1080, 30}, // duplicate
+		{0, 0, 0},        // invalid
+	}
+	l := BuildLadder(sizes)
+	want := []struct {
+		w, h, fps int
+	}{
+		{3840, 2160, 30}, {3840, 2160, 30},
+		{1920, 1080, 60}, {1920, 1080, 60},
+		{1920, 1080, 30}, {1920, 1080, 30},
+		{1280, 720, 30}, {1280, 720, 30},
+	}
+	if len(l) != len(want) {
+		t.Fatalf("ladder len=%d want %d: %+v", len(l), len(want), l)
+	}
+	for i, w := range want {
+		if l[i].Width != w.w || l[i].Height != w.h || l[i].FPS != w.fps {
+			t.Fatalf("step %d = %dx%d@%d want %dx%d@%d", i, l[i].Width, l[i].Height, l[i].FPS, w.w, w.h, w.fps)
+		}
+	}
+	// bitrate-first: full then half for the same resolution
+	if l[0].Bitrate < l[1].Bitrate || l[0].Bitrate != 2*l[1].Bitrate {
+		t.Fatalf("bitrate-first order broken: %d then %d", l[0].Bitrate, l[1].Bitrate)
+	}
+	if l[0].Bitrate == 0 {
+		t.Fatal("full-bitrate step should be non-zero")
+	}
+}

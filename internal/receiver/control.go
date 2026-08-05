@@ -12,17 +12,19 @@ import (
 // ControlChannel is the phone's RTCDataChannel ("control"). All frames are
 // JSON per docs/SPEC.md §5.
 type ControlChannel struct {
-	mu        sync.Mutex
-	dc        *webrtc.DataChannel
-	open      bool
-	onCommand func(*control.Msg)      // PC -> phone commands set by the server
-	onReport  func(*control.CapabilityReport) // phone -> PC capability hook
+	mu         sync.Mutex
+	dc         *webrtc.DataChannel
+	open       bool
+	onCommand  func(*control.Msg)             // PC -> phone commands set by the server
+	onReport   func(*control.CapabilityReport) // phone -> PC capability hook
+	onTelemetry func(*control.Telemetry)       // phone -> PC telemetry hook
 }
 
 // newControlChannel wraps the data channel and routes inbound phone->PC
-// messages. It also answers ping and records capability reports.
-func newControlChannel(dc *webrtc.DataChannel, onReport func(*control.CapabilityReport)) *ControlChannel {
-	c := &ControlChannel{dc: dc, onReport: onReport}
+// messages. It also answers ping, records capability reports, and forwards
+// telemetry to the adaptive quality engine.
+func newControlChannel(dc *webrtc.DataChannel, onReport func(*control.CapabilityReport), onTelemetry func(*control.Telemetry)) *ControlChannel {
+	c := &ControlChannel{dc: dc, onReport: onReport, onTelemetry: onTelemetry}
 	dc.OnOpen(func() {
 		c.mu.Lock()
 		c.open = true
@@ -50,6 +52,9 @@ func newControlChannel(dc *webrtc.DataChannel, onReport func(*control.Capability
 		case control.TypeTelemetry:
 			if m.Telemetry == nil {
 				return
+			}
+			if c.onTelemetry != nil {
+				c.onTelemetry(m.Telemetry)
 			}
 			log.Printf("control: telemetry battery=%d%% rssi=%d",
 				m.Telemetry.Battery, m.Telemetry.WiFiRSSI)
