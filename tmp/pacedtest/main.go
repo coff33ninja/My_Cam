@@ -31,6 +31,12 @@ func main() {
 	if len(os.Args) > 3 {
 		shimMs, _ = strconv.Atoi(os.Args[3])
 	}
+	runSecs := 8
+	if len(os.Args) > 5 {
+		if v, err := strconv.Atoi(os.Args[5]); err == nil {
+			runSecs = v
+		}
+	}
 
 	producer := exec.Command("ffmpeg",
 		"-hide_banner", "-loglevel", "error",
@@ -109,6 +115,41 @@ func main() {
 				"-i", "pipe:0",
 			}
 		}
+		if mode == "shim1" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-threads", "1",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "shim1q" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-threads", "1", "-thread_queue_size", "1",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "shimts" {
+			decArgs = []string{
+				"-hide_banner", "-loglevel", "error",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-debug", "ts",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
+		if mode == "shimrep" {
+			decArgs = []string{
+				"-hide_banner", "-report",
+				"-probesize", "32", "-analyzeduration", "0",
+				"-f", "h264",
+				"-i", "pipe:0",
+			}
+		}
 	case "plain":
 		decArgs = []string{
 			"-hide_banner", "-loglevel", "error",
@@ -152,6 +193,9 @@ func main() {
 		)
 	}
 	dec := exec.Command("ffmpeg", decArgs...)
+	if mode == "shimrep" {
+		dec.Env = append(os.Environ(), "FFREPORT=file=E:\\SCRIPTS\\Servers\\My_Cam\\data\\shimrep.log:level=info")
+	}
 	decIn, err := dec.StdinPipe()
 	if err != nil {
 		panic(err)
@@ -168,6 +212,9 @@ func main() {
 	}
 	if err := dec.Start(); err != nil {
 		panic(err)
+	}
+	if mode == "shimrep" {
+		dec.Env = append(os.Environ(), "FFREPORT=file=E:\\SCRIPTS\\Servers\\My_Cam\\data\\shimrep.log:level=info")
 	}
 
 	frameSize := 1280 * 720 * 2
@@ -220,7 +267,7 @@ func main() {
 		buf = nil
 	}
 
-	shim := mode == "shim" || mode == "shim2" || mode == "shimdbg"
+	shim := mode == "shim" || mode == "shim2" || mode == "shimdbg" || mode == "shim1" || mode == "shim1q" || mode == "shimts" || mode == "shimrep"
 	shimPeriod := time.Millisecond * 100
 	if mode == "shim2" {
 		shimPeriod = time.Millisecond * 200
@@ -240,7 +287,7 @@ func main() {
 		defer dumpFile.Close()
 	}
 
-	finishAt := time.Now().Add(8 * time.Second)
+	finishAt := time.Now().Add(time.Duration(runSecs) * time.Second)
 	for {
 		if shim {
 			select {
@@ -285,7 +332,11 @@ func main() {
 		}
 	}
 	writeAll()
-	<-reported
+	select {
+	case <-reported:
+	case <-time.After(10 * time.Second):
+		fmt.Printf("mode=%s NO FIRST FRAME within 10s of input end\n", mode)
+	}
 	_ = decIn.Close()
 	_ = dec.Process.Kill()
 	_, _ = dec.Process.Wait()
