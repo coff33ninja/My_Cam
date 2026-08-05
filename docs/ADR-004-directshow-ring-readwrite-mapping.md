@@ -38,8 +38,32 @@ even though they only read.
 - The trap is subtle (same-process refcounts never hit it), so it is now
   documented here and in `vcam_ring.h`'s concurrency contract.
 
+## Multiple producers on one ring
+
+The ring also supports several concurrent producers (the Go standby idle feed
+plus live session writers). Two contract rules make this safe:
+
+1. **`CreateFileMapping` must treat `ERROR_ALREADY_EXISTS` as success.** The
+   first producer creates the named mapping; every later producer (a session
+   writer joining while the idle feed holds the ring, or a second session)
+   receives `ERROR_ALREADY_EXISTS` and must open-and-reuse that mapping instead
+   of failing. Returning an error here leaves the session with no writer and
+   silently disables the virtual camera for that peer.
+2. **`Writer.SyncSeq()` before a producer's first write.** Each writer keeps a
+   private sequence used to pick its ring slot; readers index by the header
+   sequence and validate slot seq. A producer joining mid-stream must re-align
+   its private seq to the header (`seq = header + 1`) on its first committed
+   write so handover frames are never stale or skipped.
+
+Regression coverage: `TestSecondWriterReusesMapping`
+(`internal/virtualcam/vcam_test.go`) — a second `New` on the same mapping
+succeeds and `SyncSeq` continues the header sequence.
+
 ## Cross-references
 
 - `internal/virtualcam/vcam_ring.h` concurrency contract (updated 2026-08-05)
 - `vcam-filter/mycamfilter.cpp` — `RingReader::open` / `aLoad64` / `aLoad32`
+- `internal/receiver/vcamout.go` / `idlefeed.go` — session + idle producers:
+  `livePublishers` handoff count, first-frame `SyncSeq`
+- `internal/virtualcam/vcam_test.go` — `TestSecondWriterReusesMapping`
 - Verification: `scripts/verify-vcam.ps1` + `vcam-filter/tests/smoketest.cpp`

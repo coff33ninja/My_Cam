@@ -231,6 +231,19 @@ Virtual camera research tracks (resolved at Phase 2 start, see ADR-002):
    Consumers must open the mapping read-write for the atomic-load protocol
    (ADR-004).
 
+**Standby output (idle feed):** with no phone connected, the ring carries a
+live test card instead of black — SMPTE color bars, a sweeping line, device
+name + dynamic status text (pairing ready / connected / offline), a clock, and
+the pairing QR. It is produced by a Go-side idle producer
+(`internal/receiver/idlefeed.go`, rendering via `internal/virtualcam/testcard.go`)
+at the same 1280×720@30 YUY2 format as live sessions, so the virtual camera
+always shows meaningful content and the ring stays enumerable before the first
+phone. Handoff is in-process: a session's first committed ring frame takes over
+and the idle feed stops (a `livePublishers` count); when the last session ends,
+the idle feed resumes. Both producers call `Writer.SyncSeq()` before their
+first write so the shared header sequence — and therefore the consumers' slot
+index — continues seamlessly (ADR-004).
+
 Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. The identical composite feeds the preview fallback, so one code path covers both.
 
 ## 9. Security
@@ -263,6 +276,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 | Phone locks screen | Foreground service keeps camera + stream alive |
 | Thermal throttle | Automatic downgrade + user notification |
 | No OBS installed | Preview + URL fallback; virtual camera disabled with a clear message |
+| No camera connected | Ring carries the live standby test card (status + pairing QR) — the virtual camera never shows black; a session takes over on its first frame and hands back on disconnect |
 | Two phones at once | Separate peers, separate virtual cameras, independent controls |
 | Unknown phone model | Conservative default, probe pass, profile cached |
 | Pairing QR stale | Token expires; PC shows a fresh QR |
