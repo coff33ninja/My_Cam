@@ -34,6 +34,75 @@ const h264Codec = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-
 // startCode is the Annex-B start code the H264Payloader's emitNalus scans for.
 var startCode = []byte{0x00, 0x00, 0x00, 0x01}
 
+// encoderStopTimeout bounds how long streamLoop waits for a killed encoder to
+// unwind before it restarts anyway. Guards against a hang on the rare Windows
+// pipe-read case where a killed process never surfaces an EOF to the reader.
+const encoderStopTimeout = 2 * time.Second
+
+// standardRes is the resolution ladder this test sender reports, ordered
+// high -> low. The PC builds its degradation ladder from these (bitrate-first
+// per ADR-003), so the stream must be able to step down in resolution.
+var standardRes = [][2]int{
+	{3840, 2160},
+	{2560, 1440},
+	{1920, 1080},
+	{1280, 720},
+	{960, 540},
+	{854, 480},
+	{640, 360},
+	{480, 270},
+	{320, 180},
+}
+
+// reportSizes returns the sizes this sender can produce: every standard
+// resolution at or below the configured one at the configured frame rate,
+// plus the configured size itself if it is non-standard. Returns nil when
+// none qualify.
+func reportSizes(w, h, fps int) [][3]int {
+	var out [][3]int
+	for _, s := range standardRes {
+		if s[0] <= w && s[1] <= h {
+			out = append(out, [3]int{s[0], s[1], fps})
+		}
+	}
+	found := false
+	for _, s := range out {
+		if s[0] == w && s[1] == h {
+			found = true
+			break
+		}
+	}
+	if !found && w > 0 && h > 0 {
+		out = append(out, [3]int{w, h, fps})
+	}
+	return out
+}
+
+// streamConfig is one encoder run: the ffmpeg output dimensions, frame rate,
+// and target bitrate (0 = x264 default).
+type streamConfig struct {
+	width, height, fps, bitrate int
+}
+
+// nextConfig converts a set_quality command into a streamConfig, keeping the
+// current values wherever the command is zero (pion always sends them, but
+// defensive defaults make the sender robust to partial commands).
+func nextConfig(cur streamConfig, q control.SetQuality) streamConfig {
+	if q.Width > 0 {
+		cur.width = q.Width
+	}
+	if q.Height > 0 {
+		cur.height = q.Height
+	}
+	if q.FPS > 0 {
+		cur.fps = q.FPS
+	}
+	if q.Bitrate > 0 {
+		cur.bitrate = q.Bitrate
+	}
+	return cur
+}
+
 func main() {
 	base := flag.String("url", "http://127.0.0.1:0", "PC companion base URL")
 	width := flag.Int("w", 640, "test pattern width")
@@ -93,6 +162,11 @@ func main() {
 
 	connected := make(chan struct{})
 
+	// qualityCh carries set_quality commands from the PC to the streaming
+	// loop, which restarts the ffmpeg encoder at the new size/bitrate. A
+	// capacity of 1 with replace-on-full keeps the newest command.
+	qualityCh := make(chan control.SetQuality, 1)
+
 	track, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: h264Codec},
 		"video", "sender",
@@ -121,7 +195,7 @@ func main() {
 			Cameras: []control.Camera{{
 				ID:            "0",
 				Facing:        "rear",
-				Sizes:         [][3]int{{*width, *height, *fps}},
+				Sizes:         reportSizes(*width, *height, *fps),
 				Encoders:      []string{"h264"},
 				HardwareLevel: "full",
 				Capabilities:  []string{"flash"},
@@ -160,6 +234,12 @@ func main() {
 			var p control.SetQuality
 			_ = m.ParamsTo(&p)
 			log.Printf("control: set_quality %dx%d@%d bitrate=%d", p.Width, p.Height, p.FPS, p.Bitrate)
+			select {
+			case qualityCh <- p:
+			default:
+				<-qualityCh // drop a stale pending quality, keep the newest
+				qualityCh <- p
+			}
 		case control.TypeSetZoom:
 			var p control.SetZoom
 			_ = m.ParamsTo(&p)
@@ -240,40 +320,104 @@ func main() {
 	// media path is live are dropped, and losing the very first SPS/PPS/IDR
 	// stalls the decoder until the next keyframe.
 	<-connected
-	ff := exec.Command("ffmpeg",
+	streamLoop(track, streamConfig{width: *width, height: *height, fps: *fps}, qualityCh)
+	<-remoteReady
+}
+
+// streamLoop encodes and streams frames, restarting the ffmpeg encoder
+// whenever the PC sends a set_quality command so the live stream actually
+// changes resolution/fps/bitrate (SPEC §6). It returns when the encoder dies
+// on its own or the process is terminated.
+func streamLoop(track *webrtc.TrackLocalStaticSample, initial streamConfig, qualityCh <-chan control.SetQuality) {
+	cur := initial
+	log.Printf("sender: streaming at %dx%d@%d", cur.width, cur.height, cur.fps)
+
+	var nSamples, nBytes atomic.Int64
+
+	for {
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func(cfg streamConfig) {
+			defer close(done)
+			runEncoder(track, cfg, stop, &nSamples, &nBytes)
+		}(cur)
+
+		select {
+		case <-done:
+			log.Printf("sender: encoder stopped")
+			return
+		case next := <-qualityCh:
+			close(stop) // kill the running ffmpeg so runEncoder returns
+			// Scenario A: runEncoder unwound cleanly (killed process EOF'd the
+			// pipe). Scenario B: the kill did not reap in time (rare pipe-read
+			// edge case on Windows) — fall through rather than deadlock the
+			// restart; the stale goroutine owns a dead pipe and can never write
+			// again, so it is harmless.
+			select {
+			case <-done:
+			case <-time.After(encoderStopTimeout):
+				log.Printf("sender: encoder did not stop within %v, proceeding", encoderStopTimeout)
+			}
+			cur = nextConfig(cur, next)
+			log.Printf("sender: restarting at %dx%d@%d bitrate=%d", cur.width, cur.height, cur.fps, cur.bitrate)
+		}
+	}
+}
+
+// runEncoder spawns ffmpeg for cfg, reads the H.264 stream, and writes one
+// sample per frame to the track. Closing stop kills the encoder and unblocks
+// the read loop. Counters span encoder restarts.
+func runEncoder(track *webrtc.TrackLocalStaticSample, cfg streamConfig, stop <-chan struct{}, nSamples, nBytes *atomic.Int64) {
+	args := []string{
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi",
-		"-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", *width, *height, *fps),
+		"-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", cfg.width, cfg.height, cfg.fps),
 		"-c:v", "libx264",
 		"-preset", "veryfast",
 		"-tune", "zerolatency",
-		"-g", fmt.Sprintf("%d", *fps),
+		"-g", fmt.Sprintf("%d", cfg.fps),
 		"-x264-params", "repeat-headers=1",
 		"-pix_fmt", "yuv420p",
-		"-f", "h264", "pipe:1",
-	)
+	}
+	if cfg.bitrate > 0 {
+		args = append(args, "-b:v", fmt.Sprintf("%d", cfg.bitrate))
+	}
+	args = append(args, "-f", "h264", "pipe:1")
+
+	ff := exec.Command("ffmpeg", args...)
 	stdout, err := ff.StdoutPipe()
 	if err != nil {
-		log.Fatalf("ffmpeg stdout: %v", err)
+		log.Printf("sender: ffmpeg stdout: %v", err)
+		return
 	}
 	ff.Stderr = os.Stderr
 	if err := ff.Start(); err != nil {
-		log.Fatalf("ffmpeg start: %v", err)
+		log.Printf("sender: ffmpeg start: %v", err)
+		return
 	}
-	defer func() {
-		_ = ff.Process.Kill()
+	// One goroutine owns Kill + Wait: it either kills the encoder when stop
+	// is closed (restart) or waits for a natural exit (EOF ends the read
+	// loop below). The deferred close lets the watcher finish without a leak.
+	stopWatcher := make(chan struct{})
+	defer close(stopWatcher)
+	go func() {
+		select {
+		case <-stop:
+			_ = ff.Process.Kill()
+		case <-stopWatcher:
+		}
 		_, _ = ff.Process.Wait()
 	}()
 
 	reader, err := h264reader.NewReader(stdout)
 	if err != nil {
-		log.Fatalf("h264 reader: %v", err)
+		log.Printf("sender: h264 reader: %v", err)
+		return
 	}
 
-	frameDur := time.Second / time.Duration(*fps)
+	frameDur := time.Second / time.Duration(cfg.fps)
 	var buf []byte
 	var firstSample sync.Once
-	var nSamples, nBytes atomic.Int64
 	flush := func() {
 		if len(buf) == 0 {
 			return
@@ -281,7 +425,7 @@ func main() {
 		if err := track.WriteSample(media.Sample{Data: buf, Duration: frameDur}); err != nil {
 			log.Printf("write sample: %v", err)
 		} else {
-			firstSample.Do(func() { log.Printf("first media sample written") })
+			firstSample.Do(func() { log.Printf("sender: first media sample written") })
 		}
 		nSamples.Add(1)
 		nBytes.Add(int64(len(buf)))
@@ -310,8 +454,14 @@ func main() {
 		buf = append(buf, startCode...)
 		buf = append(buf, nal.Data...)
 	}
-	flush()
-	<-remoteReady
+	// Drop a partially accumulated frame when we were killed for a restart:
+	// the new encoder re-sends SPS/PPS/IDR, and pushing a stale tail from the
+	// old resolution could confuse the decoder. Only flush on natural EOF.
+	select {
+	case <-stop:
+	default:
+		flush()
+	}
 }
 
 func mustJSON(v any) string {

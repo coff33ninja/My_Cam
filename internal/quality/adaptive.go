@@ -34,13 +34,16 @@ type Size struct {
 }
 
 // Input is one evaluation sample, combining PC-side network stats (from
-// WebRTC GetStats) and phone-side telemetry (control.Telemetry).
+// WebRTC GetStats), PC-side host load (diag.Sampler), and phone-side
+// telemetry (control.Telemetry).
 type Input struct {
 	RTTMS        float64
 	LossPct      float64
 	JitterMS     float64
-	ThermalState string // nominal | light | severe | shutdown; "" = unknown
-	EncodeFPS    int    // 0 = unknown
+	CPUPercent   float64 // PC host busy CPU, 0-100; 0 = unknown
+	RAMPercent   float64 // PC host memory in use, 0-100; 0 = unknown
+	ThermalState string  // nominal | light | severe | shutdown; "" = unknown
+	EncodeFPS    int     // 0 = unknown
 }
 
 // Config tunes thresholds and hysteresis.
@@ -51,7 +54,11 @@ type Config struct {
 	RTTUpgradeMS      float64
 	JitterDowngradeMS float64
 	JitterUpgradeMS   float64
-	ThermalDowngrade  string // "light" | "severe" | "shutdown"; "" = never
+	CPUDowngradePct   float64 // PC busy-CPU percent that forces a step down; 0 = disabled
+	CPUUpgradePct     float64 // busy-CPU percent that blocks recovery; 0 = disabled
+	RAMDowngradePct   float64 // PC memory-in-use percent that forces a step down; 0 = disabled
+	RAMUpgradePct     float64 // memory-in-use percent that blocks recovery; 0 = disabled
+	ThermalDowngrade  string  // "light" | "severe" | "shutdown"; "" = never
 	EncodeFPSRatio    float64
 	SustainSamples    int           // consecutive bad samples to step down
 	RecoverSamples    int           // consecutive good samples to step up
@@ -67,6 +74,10 @@ func DefaultConfig() Config {
 		RTTUpgradeMS:      100,
 		JitterDowngradeMS: 50,
 		JitterUpgradeMS:   20,
+		CPUDowngradePct:   95,
+		CPUUpgradePct:     85,
+		RAMDowngradePct:   95,
+		RAMUpgradePct:     85,
 		ThermalDowngrade:  "severe",
 		EncodeFPSRatio:    0.8,
 		SustainSamples:    5,
@@ -220,6 +231,12 @@ func (c *Controller) degraded(in Input) (bool, string) {
 	if c.cfg.JitterDowngradeMS > 0 && in.JitterMS > c.cfg.JitterDowngradeMS {
 		reasons = append(reasons, fmt.Sprintf("jitter %.0fms", in.JitterMS))
 	}
+	if c.cfg.CPUDowngradePct > 0 && in.CPUPercent >= c.cfg.CPUDowngradePct {
+		reasons = append(reasons, fmt.Sprintf("pc cpu %.0f%%", in.CPUPercent))
+	}
+	if c.cfg.RAMDowngradePct > 0 && in.RAMPercent >= c.cfg.RAMDowngradePct {
+		reasons = append(reasons, fmt.Sprintf("pc ram %.0f%%", in.RAMPercent))
+	}
 	if c.cfg.ThermalDowngrade != "" && in.ThermalState != "" &&
 		thermalRank(in.ThermalState) >= thermalRank(c.cfg.ThermalDowngrade) {
 		reasons = append(reasons, "thermal "+in.ThermalState)
@@ -245,6 +262,12 @@ func (c *Controller) healthy(in Input) bool {
 		return false
 	}
 	if c.cfg.JitterUpgradeMS > 0 && in.JitterMS > c.cfg.JitterUpgradeMS {
+		return false
+	}
+	if c.cfg.CPUUpgradePct > 0 && in.CPUPercent > c.cfg.CPUUpgradePct {
+		return false
+	}
+	if c.cfg.RAMUpgradePct > 0 && in.RAMPercent > c.cfg.RAMUpgradePct {
 		return false
 	}
 	if c.cfg.ThermalDowngrade != "" && thermalRank(in.ThermalState) >= thermalRank(c.cfg.ThermalDowngrade) {

@@ -158,6 +158,95 @@ func TestEncodeFPSCollapseDowngrade(t *testing.T) {
 	}
 }
 
+func TestCPUPeakDowngrade(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.CPUPercent = 98 // default downgrade >= 95
+	for i := 0; i < 5; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("cpu peak did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+}
+
+func TestRAMPeakDowngrade(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.RAMPercent = 99 // default downgrade >= 95
+	for i := 0; i < 5; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("ram peak did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+}
+
+func TestCPULoadBlocksRecovery(t *testing.T) {
+	c := newTest(testLadder, 0)
+	// Degrade via packet loss first.
+	for i := 0; i < 5; i++ {
+		c.Evaluate(sickLoss())
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("loss did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	// Loss clears but CPU is between the upgrade (85) and downgrade (95)
+	// thresholds: degraded=false, healthy=false -> must hold, not recover.
+	in := healthy()
+	in.CPUPercent = 90
+	for i := 0; i < 20; i++ {
+		if d := c.Evaluate(in); d.Action != ActionHold {
+			t.Fatalf("recovered while cpu busy: %s (reason %q)", d.Action, d.Reason)
+		}
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	// Only once load drops below the upgrade threshold does recovery begin.
+	recovered := healthy()
+	for i := 0; i < 5; i++ {
+		c.Evaluate(recovered)
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("did not recover after load dropped: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestLoadBelowThresholdHolds(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.CPUPercent = 50 // well under downgrade(95) and upgrade(85)
+	in.RAMPercent = 60
+	for i := 0; i < 20; i++ {
+		if d := c.Evaluate(in); d.Action != ActionHold {
+			t.Fatalf("healthy host load caused %s (reason %q)", d.Action, d.Reason)
+		}
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestZeroLoadDisablesCPUAndRAMChecks(t *testing.T) {
+	c := newTest(testLadder, 0)
+	c.cfg.CPUDowngradePct = 0
+	c.cfg.CPUUpgradePct = 0
+	c.cfg.RAMDowngradePct = 0
+	c.cfg.RAMUpgradePct = 0
+	in := healthy()
+	in.CPUPercent = 100
+	in.RAMPercent = 100
+	for i := 0; i < 10; i++ {
+		if d := c.Evaluate(in); d.Action != ActionHold {
+			t.Fatalf("disabled cpu/ram checks degraded: %s (reason %q)", d.Action, d.Reason)
+		}
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
 func TestHysteresisBandNoFlap(t *testing.T) {
 	c := newTest(testLadder, 0)
 	in := healthy()

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mycam/mycam/internal/control"
+	"github.com/mycam/mycam/internal/diag"
 	"github.com/mycam/mycam/internal/quality"
 	"github.com/mycam/mycam/internal/virtualcam"
 	"github.com/pion/rtp/codecs"
@@ -72,6 +73,9 @@ type Session struct {
 	// starts conservative until the capability report arrives.
 	q *quality.Controller
 
+	// load samples PC host CPU/RAM load on each quality tick.
+	load *diag.Sampler
+
 	quit chan struct{}
 
 	Stats Stats
@@ -93,6 +97,7 @@ func newSession(id string, m *Manager) (*Session, error) {
 		frames:  NewFrameStore(),
 		dep:     &codecs.H264Packet{},
 		vcam:    vcam,
+		load:    &diag.Sampler{},
 		quit:    make(chan struct{}),
 	}
 	if q, err := quality.NewController(defaultLadder(), 0, quality.DefaultConfig()); err == nil {
@@ -478,7 +483,10 @@ func (s *Session) qualityLoop() {
 		case <-s.quit:
 			return
 		case <-t.C:
-			s.feedQuality(statsInput(s.pc.GetStats()))
+			in := statsInput(s.pc.GetStats())
+			in.CPUPercent = s.load.CPUPercent()
+			in.RAMPercent = s.load.RAMPercent()
+			s.feedQuality(in)
 		}
 	}
 }
