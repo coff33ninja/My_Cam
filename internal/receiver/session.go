@@ -80,6 +80,7 @@ type Session struct {
 	teleMu        sync.Mutex
 	teleThermal   string
 	teleEncodeFPS int
+	teleRSSI      int
 
 	// load samples PC host CPU/RAM load on each quality tick.
 	load *diag.Sampler
@@ -225,6 +226,7 @@ func newSession(id string, m *Manager) (*Session, error) {
 			s.teleMu.Lock()
 			s.teleThermal = t.ThermalState
 			s.teleEncodeFPS = t.EncodeFPS
+			s.teleRSSI = t.WiFiRSSI
 			s.teleMu.Unlock()
 		}, func(r *control.SystemCheckResult) {
 			if r == nil {
@@ -506,7 +508,16 @@ func (s *Session) qualityLoop() {
 			s.teleMu.Lock()
 			in.ThermalState = s.teleThermal
 			in.EncodeFPS = s.teleEncodeFPS
+			in.WiFiRSSI = s.teleRSSI
 			s.teleMu.Unlock()
+			// Network RTT over the control channel: ICE candidate-pair RTT is
+			// often 0 in pion stats, so measure the data path directly with a
+			// ping/pong. Fall back to the ICE value when the ping fails.
+			if ch := s.Control(); ch != nil && ch.Open() {
+				if rtt, err := ch.PingRTT(500 * time.Millisecond); err == nil {
+					in.RTTMS = float64(rtt.Milliseconds())
+				}
+			}
 			// PC decode budget (SPEC §7.2): the ring only advances as fast as
 			// the decode pipeline sustains. Ignore the startup ramp (~6s to the
 			// first frame) so a slow warm-up is not mistaken for a slow PC.

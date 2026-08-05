@@ -77,6 +77,10 @@ class WebRtcController private constructor(context: Context) {
     private var controlChannel: DataChannel? = null
     private var videoSender: RtpSender? = null
 
+    /** True once teardown() runs; in-flight analyzer frames are dropped. */
+    @Volatile
+    private var disposed = false
+
     val videoSource: VideoSource by lazy { factory.createVideoSource(false) }
     val videoTrack: VideoTrack by lazy { factory.createVideoTrack("mycam-video", videoSource) }
 
@@ -139,8 +143,15 @@ class WebRtcController private constructor(context: Context) {
     /** Frame consumer that pushes CameraX analysis frames into the WebRTC source. */
     fun frameSink(): AnalysisFrameConsumer = object : AnalysisFrameConsumer {
         override fun onFrame(image: ImageProxy) {
-            val buffer = YuvConverter.imageToI420(image)
+            // A frame may be in flight when the peer drops and the controller
+            // is torn down; pushing into a disposed native videoSource crashes
+            // the process, so drop the frame instead.
+            if (disposed) {
+                image.close()
+                return
+            }
             try {
+                val buffer = YuvConverter.imageToI420(image)
                 val frame = YuvConverter.toVideoFrame(
                     buffer,
                     image.imageInfo.rotationDegrees,
@@ -245,6 +256,7 @@ class WebRtcController private constructor(context: Context) {
     }
 
     fun teardown() {
+        disposed = true
         val pc = peerConnection
         peerConnection = null
         controlChannel = null
@@ -337,9 +349,13 @@ class WebRtcController private constructor(context: Context) {
                 lastUs = nowUs
                 return 0 to 0L
             }
-            val dt = (nowUs - lastUs) / 1_000_000.0 // ms
-            val encodeFps = if (dt > 0) ((frames - lastFrames) * 1000.0 / dt).toInt() else 0
-            val bitrate = if (dt > 0) ((bytes - lastBytes) * 8.0 / dt * 1000.0).toLong() else 0L
+            // Stats timestamps are microseconds, so dt is in seconds. The
+            // earlier code divided by 1e6 (seconds) yet multiplied fps/bitrate
+            // by 1000 as if dt were ms, over-reporting both by 1000x
+            // (enfps=3498 was really ~3.5 fps).
+            val dt = (nowUs - lastUs) / 1_000_000.0 // seconds
+            val encodeFps = if (dt > 0) ((frames - lastFrames) / dt).toInt() else 0
+            val bitrate = if (dt > 0) ((bytes - lastBytes) * 8.0 / dt).toLong() else 0L
             lastFrames = frames
             lastBytes = bytes
             lastUs = nowUs

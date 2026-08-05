@@ -1,12 +1,12 @@
 # Project Status — My_Cam
 
-Date: 2026-08-05. A living record of what exists in the repo right now, where each piece works, and what is next. If a file or module is not listed here, it is either scaffolding or dead weight.
+Date: 2026-08-06. A living record of what exists in the repo right now, where each piece works, and what is next. If a file or module is not listed here, it is either scaffolding or dead weight.
 
 ---
 
 ## 1. What this project is
 
-Android phone → WebRTC → Windows PC, exposed as a native virtual camera. Camera-first, local-first, composable pipeline (SPEC.md). The Android app now exists as a full capture→encode→transport→control implementation under `android/app` (Kotlin, CameraX + WebRTC) and compiles cleanly, but has not been device-verified yet — the "phone" is still simulated by `cmd/mycam-sender` (x264 test pattern over WebRTC) until on-device testing happens (SPEC §12 Phase 1).
+Android phone → WebRTC → Windows PC, exposed as a native virtual camera. Camera-first, local-first, composable pipeline (SPEC.md). The Android app now exists as a full capture→encode→transport→control implementation under `android/app` (Kotlin, CameraX + WebRTC) and is **device-verified on a Redmi Note 10 Pro (MIUI 13, Android 13)** — it launches, pairs, streams, and accepts control without crashing (SPEC §12 Phase 1). `cmd/mycam-sender` (x264 test pattern over WebRTC) remains the deterministic sender for CI-style checks. Remaining device work is rotation-lock behavior and broader ROM coverage (§5.2).
 
 ## 2. Current state in one paragraph
 
@@ -18,7 +18,7 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 | --- | --- | --- |
 | `mycam` | `cmd/mycam/main.go` | PC companion: receiver manager + signaling server + dashboard + diagnostics. Flags: `-host`, `-port` (0=auto), `-db` |
 | `mycam-sender` | `cmd/mycam-sender/main.go` | Test-pattern sender (stands in for the Android app). Flags: `-url`, `-w`, `-h`, `-fps`, plus quality/audio/torch/source controls |
-| `app-debug.apk` | `android/` (Gradle) | Android app — capture + WebRTC + control. Built by `scripts\build-android.ps1`; not yet device-verified (§5) |
+| `app-debug.apk` | `android/` (Gradle) | Android app — capture + WebRTC + control. Built by `scripts\build-android.ps1`; device-verified on one device (§5) |
 
 ## 4. Module inventory (PC, Go)
 
@@ -32,7 +32,7 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 | `internal/control` | `control.go`, `parse.go`, `report.go` | Control-channel message types, parsing, capability report structs |
 | `internal/diag` | `diag.go` | Dashboard self-test: ffmpeg on PATH, vcam ring, CPU/RAM headroom, disk, network adapters |
 
-## 5. Android app (Phase 1, builds — not device-verified)
+## 5. Android app (Phase 1, device-verified on one device)
 
 `android/` Gradle project: SDK 35, minSdk 26, AGP 8.7.3, Kotlin 2.0.21, project wrapper pinned to Gradle 8.10.2 (run `.\gradlew.bat :app:assembleDebug --no-daemon --no-watch-fs`). WebRTC via `io.getstream:stream-webrtc-android:1.3.10` (Maven Central). App package `com.mycam.app`; deep link `mycam://pair?...`.
 
@@ -52,6 +52,46 @@ The end-to-end LAN pipeline is **working and verified live**: `mycam-sender` enc
 | `MainActivity.kt` + `res/layout/activity_main.xml` | Preview full-screen, square **Scan QR** button, Switch/Torch/Stop, Settings gear, scan-frame overlay, status text, `mycam://` deep link, runtime permissions (camera, mic, notifications); rotation handled via `configChanges` (no activity recreation) + `onConfigurationChanged` → display-rotation rebind |
 
 Build: `powershell -File scripts\build-android.ps1` (or `cd android && .\gradlew.bat :app:assembleDebug --no-daemon --no-watch-fs`) → `app/build/outputs/apk/debug/app-debug.apk` (~50 MB). Requires JDK 17/21 + Android SDK 35 (`local.properties` → `sdk.dir`).
+
+### 5.1 On-device verification record (Redmi Note 10 Pro, MIUI 13, Android 13)
+
+- Launch: no crash at startup (a prior build crashed on a `SecurityException` reading the `@hide` `device_state_rotation_lock` setting; `isRotationLocked` now catches it and falls back to the public `ACCELEROMETER_ROTATION`).
+- Pairing → signaling → WebRTC stream → control round-trip verified on the LAN.
+- Camera switch, torch, zoom, and quality changes work via the control channel while streaming.
+- Foreground service keeps the capture alive across activity transitions.
+- **Rotation lock works** — after a full app reinstall the locked/unlocked behavior is correct on this device (the earlier misbehavior was a stale install, not a code bug).
+- **Connection loss ends badly.** When the app loses the connection to the PC server (PC sleeps, app restarts, Wi-Fi blip, signaling drop), the app closes/crashes instead of waiting for a new server or a refreshed session. `fail()` disposes the WebRTC native factory while the CameraX analyzer is still pushing frames into the disposed `videoSource` (process death). See §5.2 "Connection loss" — fix in progress.
+
+### 5.2 Android APK — what is capable / partial / not done
+
+**Works (verified on device):**
+- CameraX capture → MediaCodec H.264 encode → WebRTC H.264 SEND_ONLY transport (`control` data channel).
+- QR pairing (`ZXing`, `mycam://pair` deep link) + WebSocket signaling; multi-PC support via `PcStore` (saved host:port targets, fresh token via `POST /api/pair/start`).
+- Control channel: `set_source` (front/rear), `set_torch`, `set_zoom`, `set_quality` (resolution/fps), `ping→pong`, `system_check`; `set_audio` wired to the mic track.
+- Telemetry loop (battery %, battery temp, Wi-Fi RSSI, thermal state) + capability report + E2E handshake encode probe.
+- Foreground `LifecycleService` (camera|mic) with Stop-action notification.
+- Camera switch + torch + linear zoom (CameraX), continuous autofocus, upright encoded frames.
+- Rotation lock (auto-rotate on/off) respected, incl. live change via `ContentObserver` (verified after clean reinstall).
+
+**Partial / known limitations:**
+- **Connection loss closes/crashes the app (root cause identified).** When the server vanishes (PC asleep, app restarted, signaling dropped, Wi-Fi blip), `StreamController.fail()` disposes the WebRTC native factory/`videoSource` while the CameraX analyzer is still delivering frames into it → native crash / process exit. It must instead tear down the transport safely, keep the camera + QR pairing alive, and wait for a new server or reconnect. (Also: **pairing must persist after each session** — today a session ending leaves no way to re-pair to a fresh server without relaunching the app.)
+- **E2E handshake is dev-testing mode only.** `system_check`/`system_check_result` runs from the dashboard "Verify link" (SPEC §15.2); it is not yet wired into the phone-side flow as a consistent, repeatable gate, and it is exercised only in dev testing. Must become a stable, always-on check with defined retry/timeout semantics before Phase 1 acceptance is trustworthy.
+- **Single-device verification.** Verified on one device (Redmi Note 10 Pro). No other Android version/ROM has been exercised.
+- **QR in the idle feed only appears after a pairing token exists.** Token minting is dashboard-driven (`POST /api/pair/start`); the ring's standby QR reflects whatever token `server.pairing` holds and regenerates only when the URI changes (60s TTL). No phone-side token auto-mint on connect.
+- **Mic audio** — track + `set_audio` exist and `RECORD_AUDIO` is requested, but no end-to-end audio test has been run.
+- **`set_quality` bitrate field** — accepted but not per-preset: encoder runs under a fixed 10 Mbps ceiling (`setVideoMaxBitrate`); WebRTC congestion control drives actual bitrate below it, and resolution/fps presets rebind the analyzer (SPEC §5 allows this).
+- **`set_source: "off"`** — constant exists but the phone ignores it (off = stop streaming is undefined phone-side).
+- **`probe_result`** — not emitted (legacy settings-probe pass; the E2E handshake uses `system_check`/`system_check_result` instead).
+- **Auto-reconnect** — WS/peer loss puts the phone in ERROR and requires manual re-pair; no exponential-backoff reconnect.
+
+**Not done:**
+- Connection-loss resilience: safe teardown + keep QR pairing alive + wait/reconnect on server loss (fix in progress).
+- E2E handshake as a consistent, always-on, repeatable gate (currently dev-testing mode only).
+- Multi-device / multi-ROM verification matrix.
+- Phone-side automatic pairing-token minting for the idle-feed QR.
+- End-to-end mic audio verification.
+- Per-preset bitrate control.
+- `set_source: "off"` semantics, `probe_result`, auto-reconnect.
 
 ## 6. Native virtual camera (Phase 2)
 
@@ -92,7 +132,8 @@ Build: `powershell -File scripts\build-android.ps1` (or `cd android && .\gradlew
 
 ## 8. What is NOT done yet (gaps)
 
-- **Android app — device verification pending.** The app is fully implemented and compiles, but has not run on a physical phone yet. SPEC §12 Phase 1's "scan QR → stream → control while streaming → reconnect" items stay unchecked until an on-device pass with `mycam` on the LAN.
+- **Android app — connection-loss resilience missing.** The app closes/crashes when it loses the server (PC sleeps, app restarted, signaling drop, Wi-Fi blip): `StreamController.fail()` disposes the WebRTC native factory while the CameraX analyzer still pushes frames into the disposed `videoSource`. It should tear down the transport safely, keep the camera + QR pairing alive, and wait for a new server / reconnect. Pairing must also persist across sessions (today a session end leaves no re-pair path without relaunching). Verified on one device only (Redmi Note 10 Pro, MIUI 13, Android 13): launch, pairing, streaming, control, rotation lock. SPEC §12 Phase 1's "scan QR → stream → control while streaming → reconnect" stays mostly checked; "reconnect" is not implemented (see §5.2).
+- **E2E handshake is dev-testing mode only (SPEC §15.2).** `system_check`/`system_check_result` is triggered from the dashboard "Verify link" and has not been made a consistent, always-on, repeatable gate with defined retry/timeout semantics on the phone side. Documented here as a known issue to resolve before Phase 1 acceptance.
 - **Mic audio (Opus)** — track + `set_audio` control are implemented and `RECORD_AUDIO` is requested, but no end-to-end mic test exists (SPEC §12 Phase 2 "Mic audio streams").
 - **Auto-reconnect (SPEC §6)** — not implemented: WS/peer loss puts the phone in ERROR and requires manual re-pair. No exponential-backoff reconnect yet.
 - **`set_source: "off"`** — the constant exists in `control` but the phone ignores it (off = stop streaming is undefined phone-side).

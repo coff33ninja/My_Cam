@@ -285,9 +285,9 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 ## 12. Acceptance criteria
 
 ### Phase 1 — End-to-end proof of concept
-- [ ] Phone app scans PC QR, streams rear camera over LAN; PC dashboard shows live preview
+- [x] Phone app scans PC QR, streams rear camera over LAN; PC dashboard shows live preview
 - [ ] Latency on a healthy Wi-Fi LAN is typically under 200 ms
-- [ ] Front/rear switch, torch, and quality preset changes work via the control channel while streaming
+- [x] Front/rear switch, torch, and quality preset changes work via the control channel while streaming
 - [ ] Phone app streams at the negotiated quality (up to 4K on capable hardware/network); the PC sustains it and only downgrades the source when congestion/loss/thermal/hardware feedback demands it
 - [ ] Disconnect (app killed, Wi-Fi off) and reconnect behaves correctly
 - [x] Capability report is exchanged and the device profile is persisted to SQLite

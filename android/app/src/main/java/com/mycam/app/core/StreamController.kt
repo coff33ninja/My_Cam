@@ -23,6 +23,7 @@ import com.mycam.app.signaling.SignalingListener
 import com.mycam.app.telemetry.DeviceTelemetry
 import com.mycam.app.transport.WebRtcController
 import com.mycam.app.transport.WebRtcListener
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -82,7 +83,15 @@ class StreamController private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    // Stray exceptions from background work (telemetry loop, probe, bind) must
+    // never kill the app — log and let the session fail gracefully instead.
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { _, t ->
+        Log.e(TAG, "coroutine failed", t)
+    }
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main + coroutineExceptionHandler
+    )
 
     private val uiListeners = java.util.concurrent.CopyOnWriteArrayList<StreamUi>()
 
@@ -234,13 +243,21 @@ class StreamController private constructor(context: Context) {
         if (state == State.STREAMING) {
             sendControl(ControlMessages.streamEvent(EventTypes.ERROR, reason).toString())
         }
+        // Tear down the camera FIRST: the analyzer is still feeding frames
+        // into WebRTC's videoSource, and disposing the factory under a live
+        // frame push is a native crash. Unbinding stops the frame flow before
+        // the transport is released.
+        cameraController.unbind()
         signaling?.close()
         signaling = null
         if (webrtc != null) {
             webrtc = null
             com.mycam.app.transport.WebRtcController.releaseInstance()
         }
-        setState(State.ERROR, reason)
+        // Do not die on connection loss: keep QR pairing alive so the user can
+        // connect to a new/refreshed server (session persists across re-pairs).
+        setState(State.IDLE, reason)
+        beginPairing()
     }
 
     // ------------------------------------------------------------------

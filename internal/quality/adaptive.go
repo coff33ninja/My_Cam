@@ -46,6 +46,7 @@ type Input struct {
 	DecodeFPS    float64 // PC output frames/sec reaching the virtual camera; 0 = unknown
 	ThermalState string  // nominal | light | severe | shutdown; "" = unknown
 	EncodeFPS    int     // 0 = unknown
+	WiFiRSSI     int     // phone WiFi signal in dBm; 0 = unknown
 }
 
 // Config tunes thresholds and hysteresis.
@@ -61,6 +62,7 @@ type Config struct {
 	RAMDowngradePct   float64 // PC memory-in-use percent that forces a step down; 0 = disabled
 	RAMUpgradePct     float64 // memory-in-use percent that blocks recovery; 0 = disabled
 	ThermalDowngrade  string  // "light" | "severe" | "shutdown"; "" = never
+	RSSIDowngrade     int     // phone WiFi signal (dBm) at or below which the source steps down; 0 = disabled
 	EncodeFPSRatio    float64
 	DecodeFPSRatio    float64       // PC output fps must be >= ratio*step.FPS or the source steps down (0 = disabled)
 	SustainSamples    int           // consecutive bad samples to step down
@@ -83,6 +85,7 @@ func DefaultConfig() Config {
 		RAMDowngradePct:   95,
 		RAMUpgradePct:     85,
 		ThermalDowngrade:  "severe",
+		RSSIDowngrade:     -80, // weak WiFi signal: step down before loss spikes
 		EncodeFPSRatio:    0.8,
 		DecodeFPSRatio:    0.7,
 		SustainSamples:    5,
@@ -189,12 +192,15 @@ func (c *Controller) SetCeiling(i int) {
 // Evaluate feeds one sample and returns the decision. A sustained degradation
 // (SustainSamples) steps the ladder down (toward lower quality); sustained
 // recovery (RecoverSamples) steps back up, never above the ceiling. Both are
-// gated by Cooldown.
+// gated by Cooldown. When a downgrade is capability-driven (the encode or
+// decode path cannot sustain the step's fps), the ceiling is permanently
+// lowered to the new step so the controller settles there instead of
+// re-climbing into a step the source or sink has proven it cannot sustain.
 func (c *Controller) Evaluate(in Input) Decision {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	bad, reason := c.degraded(in)
+	bad, reason, capability := c.degraded(in)
 	good := !bad && c.healthy(in)
 
 	switch {
@@ -216,6 +222,10 @@ func (c *Controller) Evaluate(in Input) Decision {
 		c.bad, c.good = 0, 0
 		c.lastChange = now
 		c.noUpgradeUntil = now.Add(c.cfg.DowngradeLockout)
+		if capability {
+			c.ceiling = c.idx // this step's fps is unattainable; do not retry
+			reason += fmt.Sprintf(" | ceiling capped at step %d", c.idx)
+		}
 		return Decision{Action: ActionDowngrade, Index: c.idx, Reason: reason}
 	}
 	if good && c.good >= c.cfg.RecoverSamples && c.idx > c.ceiling && cooldownOK &&
@@ -229,8 +239,12 @@ func (c *Controller) Evaluate(in Input) Decision {
 }
 
 // degraded reports whether any threshold crossed into "step down" territory.
-func (c *Controller) degraded(in Input) (bool, string) {
+// The second return is true when the degradation is capability-driven (encode
+// or decode fps below target): a source or sink that cannot sustain a step's
+// fps will not recover mid-session, so the step is capped off the ladder.
+func (c *Controller) degraded(in Input) (bool, string, bool) {
 	var reasons []string
+	capability := false
 	if c.cfg.LossDowngradePct > 0 && in.LossPct > c.cfg.LossDowngradePct {
 		reasons = append(reasons, fmt.Sprintf("loss %.1f%%", in.LossPct))
 	}
@@ -250,22 +264,27 @@ func (c *Controller) degraded(in Input) (bool, string) {
 		thermalRank(in.ThermalState) >= thermalRank(c.cfg.ThermalDowngrade) {
 		reasons = append(reasons, "thermal "+in.ThermalState)
 	}
+	if c.cfg.RSSIDowngrade < 0 && in.WiFiRSSI != 0 && in.WiFiRSSI < c.cfg.RSSIDowngrade {
+		reasons = append(reasons, fmt.Sprintf("wifi rssi %ddBm", in.WiFiRSSI))
+	}
 	if c.cfg.EncodeFPSRatio > 0 && in.EncodeFPS > 0 {
 		step := c.ladder[c.idx]
 		if step.FPS > 0 && float64(in.EncodeFPS) < c.cfg.EncodeFPSRatio*float64(step.FPS) {
 			reasons = append(reasons, fmt.Sprintf("encode fps %d < %.0f", in.EncodeFPS, c.cfg.EncodeFPSRatio*float64(step.FPS)))
+			capability = true
 		}
 	}
 	if c.cfg.DecodeFPSRatio > 0 && in.DecodeFPS > 0 {
 		step := c.ladder[c.idx]
 		if step.FPS > 0 && in.DecodeFPS < c.cfg.DecodeFPSRatio*float64(step.FPS) {
 			reasons = append(reasons, fmt.Sprintf("pc decode fps %.0f < %.0f", in.DecodeFPS, c.cfg.DecodeFPSRatio*float64(step.FPS)))
+			capability = true
 		}
 	}
 	if len(reasons) == 0 {
-		return false, ""
+		return false, "", false
 	}
-	return true, "degraded: " + strings.Join(reasons, ", ")
+	return true, "degraded: " + strings.Join(reasons, ", "), capability
 }
 
 // healthy reports whether every metric is below its recovery threshold.

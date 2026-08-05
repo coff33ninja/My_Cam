@@ -343,14 +343,72 @@ func TestDecodeFPSLagDowngradeAndBlocksRecovery(t *testing.T) {
 	if c.CurrentIndex() != 2 {
 		t.Fatalf("decode lag should keep stepping down: CurrentIndex=%d want 2", c.CurrentIndex())
 	}
-	// Once decode sustains the current step, recovery is allowed.
+	// Capability-driven downgrades permanently lower the ceiling: decode was
+	// proven incapable of 4K30 and 1080p30, so once decode sustains 720p the
+	// controller must settle there instead of re-climbing into steps it failed.
+	if c.Ceiling() != 2 {
+		t.Fatalf("decode lag should cap the ceiling: Ceiling=%d want 2", c.Ceiling())
+	}
 	rec := healthy()
 	rec.DecodeFPS = 30
 	for i := 0; i < 5; i++ {
 		c.Evaluate(rec)
 	}
+	if c.CurrentIndex() != 2 {
+		t.Fatalf("recovery must not re-climb above the cap: CurrentIndex=%d want 2", c.CurrentIndex())
+	}
+}
+
+func TestLossDowngradeDoesNotCapCeiling(t *testing.T) {
+	c := newTest(testLadder, 0)
+	for i := 0; i < 5; i++ {
+		c.Evaluate(sickLoss())
+	}
 	if c.CurrentIndex() != 1 {
-		t.Fatalf("did not recover with healthy decode: CurrentIndex=%d want 1", c.CurrentIndex())
+		t.Fatalf("loss did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	if c.Ceiling() != 0 {
+		t.Fatalf("network downgrade must not cap the ceiling: Ceiling=%d want 0", c.Ceiling())
+	}
+	// Network recovers -> re-upgrade to 4K is allowed.
+	for i := 0; i < 5; i++ {
+		c.Evaluate(healthy())
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("loss recovery should climb back: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestRSSIDowngradeIsNetworkNotCapability(t *testing.T) {
+	c := newTest(testLadder, 0)
+	in := healthy()
+	in.WiFiRSSI = -90 // well below the -80 floor
+	for i := 0; i < 5; i++ {
+		c.Evaluate(in)
+	}
+	if c.CurrentIndex() != 1 {
+		t.Fatalf("weak signal did not downgrade: CurrentIndex=%d want 1", c.CurrentIndex())
+	}
+	if c.Ceiling() != 0 {
+		t.Fatalf("weak signal is network, must not cap ceiling: Ceiling=%d want 0", c.Ceiling())
+	}
+	// Signal improves -> recovery to 4K is allowed.
+	for i := 0; i < 5; i++ {
+		c.Evaluate(healthy())
+	}
+	if c.CurrentIndex() != 0 {
+		t.Fatalf("signal recovery should climb back: CurrentIndex=%d want 0", c.CurrentIndex())
+	}
+}
+
+func TestRSSIUnknownOrStrongDoesNotDegrade(t *testing.T) {
+	c := newTest(testLadder, 0)
+	for _, rssi := range []int{0, -45, -60} {
+		in := healthy()
+		in.WiFiRSSI = rssi
+		if d := c.Evaluate(in); d.Action != ActionHold {
+			t.Fatalf("rssi=%d should hold: %s", rssi, d.Action)
+		}
 	}
 }
 
