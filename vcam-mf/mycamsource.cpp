@@ -676,7 +676,10 @@ STDMETHODIMP MyCamMediaStream::GetStreamState(MF_STREAM_STATE *pState) {
 // Non-interface methods
 HRESULT MyCamMediaStream::Start(IMFMediaType *pMediaType) {
     AutoLock lock(&m_lock);
-    if (pMediaType == nullptr) return E_INVALIDARG;
+    if (pMediaType == nullptr) {
+        MFTrace(L"Stream::Start: pMediaType == NULL (rejecting)");
+        return E_INVALIDARG;
+    }
 
     GUID subtype = GUID_NULL;
     UINT32 w = 0, h = 0, fps = 0;
@@ -1005,9 +1008,16 @@ STDMETHODIMP MyCamMediaSource::Start(IMFPresentationDescriptor *pPD,
                 // Forward the caller's current media type.
                 IMFMediaTypeHandler *mth = nullptr;
                 IMFMediaType *mt = nullptr;
-                if (SUCCEEDED(sd->GetMediaTypeHandler(&mth))) {
-                    mth->GetCurrentMediaType(&mt);
+                HRESULT hrMth = sd->GetMediaTypeHandler(&mth);
+                HRESULT hrGet = E_FAIL;
+                if (SUCCEEDED(hrMth)) {
+                    hrGet = mth->GetCurrentMediaType(&mt);
+                    MFTrace(L"Source::Start: GetCurrentMediaType hr=0x%08lX mt=%p",
+                            static_cast<unsigned long>(hrGet), mt);
                     mth->Release();
+                } else {
+                    MFTrace(L"Source::Start: GetMediaTypeHandler hr=0x%08lX",
+                            static_cast<unsigned long>(hrMth));
                 }
                 CHECKHR(m_spEventQueue->QueueEventParamUnk(
                     MENewStream, GUID_NULL, S_OK, static_cast<IMFMediaStream2 *>(stream)));

@@ -313,7 +313,10 @@ class WebRtcController private constructor(context: Context) {
 
             override fun onMessage(buffer: DataChannel.Buffer) {
                 if (!buffer.binary) {
-                    listener?.onControlMessage(String(buffer.data.array()))
+                    val data = buffer.data
+                    val bytes = ByteArray(data.remaining())
+                    data.get(bytes)
+                    listener?.onControlMessage(String(bytes))
                 }
             }
         }
