@@ -89,7 +89,7 @@ The product is camera-first. It does one thing and does it well.
 ## 5. Transport & protocol
 
 - **Transport:** WebRTC (DTLS-SRTP). Chosen for hardware encoding, adaptive bitrate, congestion control, audio, encryption, and future NAT traversal.
-- **Video:** H.264 baseline→high (universal). H.265 negotiated only when both ends confirm support. The receiver accepts high-resolution sources (1080p, 2K, 4K) and downscales to the session's output target (720p30 by default; configurable) — high-res input is decoded, then scaled by the `scale,pad,fps` filter. Bitrate adapts via WebRTC congestion control; a manual quality preset caps the source's upper bound. Degradation is feedback-driven and downward on the **source** — bitrate first, then resolution/fps steps (4K → 1080p → 720p). The output target stays fixed for the session.
+- **Video:** H.264 baseline→high (universal). H.265 negotiated only when both ends confirm support. The receiver accepts high-resolution sources (1080p, 2K, 4K) and outputs at the session's **native output bound** (ADR-005): the bound is the negotiated source's native size chosen once per session (e.g. 1080p60 in → 1080p60 out), and the decode `scale,pad,fps` filter matches the source to it. fps is dynamic 30–60+ within the session. Bitrate adapts via WebRTC congestion control; a manual quality preset caps the source's upper bound. Degradation is feedback-driven and downward on the **source** — bitrate first, then resolution/fps steps (4K → 1080p → 720p); the output bound stays fixed for the session (mid-session steps renegotiate the source only, never the vcam format).
 
 - **Transport:** any network adapter the OS exposes. The pair never assumes the link type — Ethernet, Wi-Fi 5/6/6E, 5G (tethering or standalone), VPN tunnels, IPN — because the same link can change (Ethernet ↔ Wi-Fi ↔ VPN) while streaming. The actual capacity comes from measured throughput/RTT/loss/jitter (WebRTC congestion control + telemetry), not from the adapter's nominal link speed.
 - **Audio:** Opus mic stream, optional (default off).
@@ -136,7 +136,7 @@ button and the phone's in-app connection test (user-facing on both ends, §15).
 - Lost media connection → exponential backoff reconnect to the signaling server; the stream restarts automatically. Live stream = always drop old frames, never buffer.
 - Phone screen off / app backgrounded → foreground service holds the camera and stream.
 - Thermal throttling (from `telemetry`) → receiver automatically downgrades the **source** to the next-lower quality preset and notifies the user.
-- Congestion / packet loss / high latency / weak Wi-Fi signal → same downgrade path on the source: bitrate, then resolution/fps steps (4K → 1080p → 720p). The output target stays fixed for the session; quality only drops when hardware or network actually degrades.
+- Congestion / packet loss / high latency / weak Wi-Fi signal → same downgrade path on the source: bitrate, then resolution/fps steps (4K → 1080p → 720p). The output bound stays fixed for the session (ADR-005); quality only drops when hardware or network actually degrades.
 - The downgrade path is stable against oscillation: a step the encode/decode path cannot sustain (encode/decode fps below target) is **capped off** for the rest of the session, while a network-caused downgrade recovers once the link does (§7.2.1).
 - Multiple phones → each gets its own peer, its own virtual camera, and its own controls.
 
@@ -175,22 +175,26 @@ phone_capabilities ∩ pc_decode_capabilities ∩ network_budget
 
 The intersection has **no artificial resolution ceiling** — the source runs at
 the highest config the phone, network, and PC decode budget allow (up to the
-phone's maximum, typically 4K). The PC downscales the received stream to the
-session's output target; it never forces the phone down just to fit. The
+phone's maximum, typically 4K). The PC's **output bound follows the source**
+(ADR-005): at session start it is set to the negotiated native size that the
+capability report, `system_check_result`, and measured PC decode budget
+support, so a 1080p/4K phone yields a 1080p (or higher) vcam + preview instead
+of a fixed 720p30. The PC never forces the phone down just to fit. The
 network budget is **measured, not assumed from the adapter** (a gigabit
 Ethernet link and a 5G tether each report their own real throughput/loss via
 congestion control + telemetry):
 
-- Phone capable of 4K60 + healthy network + PC decode headroom → recommend **4K30 H.265**, downscaled to the output target.
-- Phone 4K30 + Wi-Fi 6/5G + decodable PC → recommend **4K30 or 1080p60 H.264/H.265**, chosen from measured budget.
+- Phone capable of 4K60 + healthy network + PC decode headroom → recommend **4K30 H.265**, output bound 4K.
+- Phone 4K30 + Wi-Fi 6/5G + decodable PC → recommend **4K30 or 1080p60 H.264/H.265**, chosen from measured budget; output bound matches the recommended step.
 - Phone 1080p30 + constrained budget (poor signal, tunnel overhead) → recommend **1080p30 H.264**, then let telemetry drive downward if needed.
 - Unknown device → conservative default **720p30 H.264**, then probe upward as far as hardware and network sustain.
 
 Sustain-first, downgrade-last: both ends run whatever quality is configured for
 as long as hardware and network hold; quality is lowered **only** on actual
 degradation — congestion, loss, latency, or thermal — via the source
-steps (4K → 1080p → 720p), bitrate first. The output target stays fixed for the
-session.
+steps (4K → 1080p → 720p), bitrate first. The output bound stays fixed for the
+session; mid-session downgrades are absorbed by the decode `scale` filter, and
+fps stays dynamic 30–60+ (ADR-005).
 
 ### 7.2.1 Adaptive control loop (anti-oscillation)
 
@@ -269,13 +273,15 @@ live test card instead of black — SMPTE color bars, a sweeping line, device
 name + dynamic status text (pairing ready / connected / offline), a clock, and
 the pairing QR. It is produced by a Go-side idle producer
 (`internal/receiver/idlefeed.go`, rendering via `internal/virtualcam/testcard.go`)
-at the same 1280×720@30 YUY2 format as live sessions, so the virtual camera
-always shows meaningful content and the ring stays enumerable before the first
-phone. Handoff is in-process: a session's first committed ring frame takes over
-and the idle feed stops (a `livePublishers` count); when the last session ends,
-the idle feed resumes. Both producers call `Writer.SyncSeq()` before their
-first write so the shared header sequence — and therefore the consumers' slot
-index — continues seamlessly (ADR-004).
+in the same YUY2 format and geometry as the last session's output bound
+(ADR-005), so the virtual camera always shows meaningful content, the ring
+stays enumerable before the first phone, and the idle→live handoff does not
+change the consumer's negotiated format. Handoff is in-process: a session's
+first committed ring frame takes over and the idle feed stops (a
+`livePublishers` count); when the last session ends, the idle feed resumes.
+Both producers call `Writer.SyncSeq()` before their first write so the shared
+header sequence — and therefore the consumers' slot index — continues
+seamlessly (ADR-004).
 
 Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. The identical composite feeds the preview fallback, so one code path covers both.
 
@@ -290,7 +296,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 ## 10. Constraints
 
 - **Latency:** typical end-to-end < 200 ms on a healthy LAN; acceptable < 400 ms. Live-stream semantics (always drop, never buffer).
-- **Quality:** sustain-first, downgrade-last. The source runs at the highest config the phone/camera, network, and PC decode budget allow — up to 4K for modern phones and high-bitrate IP cameras. The PC downscales to the session's output target (720p30 default). Quality drops only on actual hardware/network degradation (bitrate → resolution/fps steps); no artificial input ceiling. (ADR-003)
+- **Quality:** sustain-first, downgrade-last. The source runs at the highest config the phone/camera, network, and PC decode budget allow — up to 4K for modern phones and high-bitrate IP cameras. The PC outputs at the session's **native output bound** (chosen once per session from the negotiated source; ADR-005) — no fixed 720p downscale. Quality drops only on actual hardware/network degradation (bitrate → resolution/fps steps); no artificial input ceiling. (ADR-003 input side, ADR-005 output side)
 - **Network:** works over any adapter — Ethernet, Wi-Fi 5/6/6E, 5G cellular (tether/standalone), VPN tunnels, IPN. Budget is measured in real time, never assumed from the adapter type or nominal link speed.
 - **Multi-source:** the PC handles several simultaneous peers without the UI choking (target: 2 phone + 1 webcam on the dev machine, an 8-core/16-thread Ryzen with gigabit Ethernet + Wi-Fi 6).
 - **Battery:** quality presets should exist for battery-conscious streaming; app surfaces battery + temperature.
@@ -322,6 +328,8 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 - [ ] Latency on a healthy Wi-Fi LAN is typically under 200 ms
 - [x] Front/rear switch, torch, and quality preset changes work via the control channel while streaming
 - [ ] Phone app streams at the negotiated quality (up to 4K on capable hardware/network); the PC sustains it and only downgrades the source when congestion/loss/thermal/hardware feedback demands it
+- [ ] The PC's output bound matches the negotiated source (ADR-005): a session whose source sustains 1080p60 produces a 1080p60 vcam + preview, not a fixed 720p30; fps stays dynamic 30–60+ without a vcam format change
+- [ ] Mid-session source downgrades (e.g. 4K → 720p) keep the output bound stable and are absorbed by the decode `scale` filter — no consumer-visible format flip
 - [ ] Disconnect (app killed, Wi-Fi off) and reconnect behaves correctly
 - [x] Capability report is exchanged and the device profile is persisted to SQLite
 - [x] PC self-test reports ffmpeg/vcam/CPU/RAM/disk/adapters with a verdict (SPEC §15.1)
@@ -362,7 +370,7 @@ Compositor backend: ffmpeg `filter_complex` composite → virtual camera input. 
 1. **PC companion stack:** Go + Pion WebRTC, single binary, built-in web dashboard served by the same process. (ADR-001)
 2. **Virtual camera v1:** native Media Foundation / DirectShow, no OBS dependency. (ADR-002)
 3. **Composite backend:** ffmpeg `filter_complex` → virtual camera / preview.
-4. **High-res sources, downscaled output:** no input ceiling — the receiver accepts 1080p/2K/4K and IP-camera feeds and downscales to the session's output target; degradation is feedback-driven and downward on the source only. (ADR-003)
+4. **High-res sources, native output bound:** no input ceiling — the receiver accepts 1080p/2K/4K and IP-camera feeds; the session output bound is the negotiated native size chosen once per session (ring created at the bound, fps dynamic 30–60+), not a fixed 720p30. (ADR-003 input side; ADR-005 output side)
 5. **Ring consumer access:** native backends open the `MyCamVcam` mapping read-write so the interlocked load protocol can run; LOCK CMPXCHG faults on read-only views. (ADR-004)
 
 ### To confirm at implementation

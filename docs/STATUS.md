@@ -122,10 +122,11 @@ seconds.
     from rebinding/stalling the feed.
 5. **Companion output cap (PC side):** the vcam ring and decode pipeline are
    fixed at 1280×720 regardless of the negotiated source, so the PC discards
-   everything above 720p even if the phone delivers it. Resize the ring/decode
-   pipeline to match the negotiated step (re-create the vcam at the step's
-   WxH and restart ffmpeg with the new scale target) so the output follows the
-   phone gracefully. See §5.1.
+   everything above 720p even if the phone delivers it. **Decided (2026-08-06):
+   bound-then-native output (ADR-005).** Create the ring at the session's
+   native output bound (reserved so it never grows), bind the ffmpeg `scale`
+   target and `yuy2Sink` to the bound-created writer, keep fps dynamic
+   30–60+, and have the idle feed adopt the last session geometry. See §5.1.
 
 ## 2.3 Roadmap — quality control enhancements (captured 2026-08-06)
 
@@ -196,26 +197,28 @@ Ideas from the session, ordered roughly by dependency. None started yet.
      reported CBR/VBR modes; WebRTC congestion control still backs off below
      the ceiling when the link is saturated.
 7. **PC output target must follow the source — stop downscaling everything to
-   720p30.** Today the receiver *always* outputs 1280×720@30 regardless of what
-   the phone sends: `internal/receiver/decode.go` defaults (1280×720@30),
+   720p30.** **Decided (2026-08-06):** bound-then-native output (ADR-005).
+   Today the receiver *always* outputs 1280×720@30 regardless of what the phone
+   sends: `internal/receiver/decode.go` defaults (1280×720@30),
    `session.go:98` (`virtualcam.Config{Width: 1280, Height: 720, FPS: 30}`),
    and the idle feed. So even when the phone streams 1080p/4K, the vcam and
    MJPEG preview are downscaled to 720p30 — the quality engine adjusts the
    source while the output stays flat, i.e. the visible quality is "make
    believe." The PC decode budget is not the limit (off-line bench: 4K→720
    lanczos ~149 fps).
-   - **Session output target = negotiated source upper bound, not a constant.**
-     Pick the output geometry at session start from the capability report +
-     `system_check_result` (ladder top × PC decode budget × consumer
-     tolerance), so a 1080p/4K phone yields a 1080p (or higher) vcam + preview.
-   - **Constraint to respect:** the vcam/ring geometry is fixed per session —
-     the ring mapping, DirectShow/MF sources, and real consumers (Teams, OBS,
-     Camera app) expect one stable format. So the target is chosen *once per
-     session*, and mid-session ladder drops still downscale to that session
-     target. Do not flip vcam format mid-stream.
-   - **Passthrough when the source drops below the target** (e.g. phone
-     degraded to 540p): output at the source resolution rather than upscaling
-     to the session target.
+   - **Session output bound = negotiated source upper bound, chosen once per
+     session** from `capability_report ∩ system_check_result ∩ measured PC
+     decode budget` — a 1080p60 source yields a 1080p60 vcam + preview.
+   - **Ring created at the bound** (reserved so it never needs to grow);
+     `SetResolution` only moves within the reservation. Decoder `scale` target
+     and `yuy2Sink.frameBytes` follow the bound-created writer.
+   - **fps is dynamic 30–60+ within the session** (ring header fps is re-read
+     per frame by consumers — already safe; `mycamfilter.cpp:246`).
+   - **Mid-session ladder drops renegotiate only the source**; the decode
+     `scale` filter absorbs them and the vcam format never flips (consumer
+     buffer contract, ADR-005). Do not flip vcam format mid-stream.
+   - **Idle feed adopts the last session geometry** so the idle→live handoff
+     keeps the consumer's negotiated format stable.
    - Dependencies: this is what makes items 1–6 observable — 1080p60 steps,
      real CBR/VBR bitrates, and an uncapped ceiling are pointless if the PC
      still outputs 720p30.

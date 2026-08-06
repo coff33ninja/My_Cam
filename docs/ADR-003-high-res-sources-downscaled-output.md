@@ -1,6 +1,9 @@
 # ADR-003 — High-Res Sources, Downscaled Output
 
-- Status: Accepted
+- Status: Accepted (input side); **superseded on the output side by ADR-005
+  (2026-08-06)** — the "no resolution ceiling on the source" decision stands,
+  the "downscale to a fixed 720p30 output target" decision is replaced by a
+  native output bound chosen once per session.
 - Date: 2026-08-05
 
 ## Context
