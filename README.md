@@ -77,18 +77,31 @@ receiver decodes and publishes YUY2 frames into a named shared-memory ring
 
 ```powershell
 # PC companion (auto port, auto LAN IP) — prints the dashboard URL + pairing QR
+# NOTE: run from an ELEVATED (admin) terminal. mycam creates the
+# Global\MyCamVcam shared ring, which requires SeCreateGlobalPrivilege.
 go run ./cmd/mycam
 #   The pairing QR code is shown in two places:
 #     - the camera feed itself (standby test card, via the virtual camera), and
 #     - the pairing/dashboard web page, e.g. http://localhost:5473/
 #   (the port is auto-assigned and printed at startup)
 
-# Test-pattern sender against it
+# Test-pattern sender against it (mycam-sender itself does not need elevation)
 go run ./cmd/mycam-sender -url http://127.0.0.1:<port>
 
-# Build a release binary
-go build -o bin\mycam.exe ./cmd/mycam
+# Build a release binary into bin\
+powershell -File scripts\build-mycam.ps1
+#   bin\mycam.exe carries a requireAdministrator manifest, so it always
+#   prompts for elevation on launch (needed for the Global\MyCamVcam ring).
 ```
+
+Then run the built binary from the `bin` folder (elevated terminal):
+
+```powershell
+cd bin
+.\mycam.exe
+```
+
+The exe prints the auto-assigned dashboard URL and pairing QR at startup.
 
 Requires Windows 10/11, Go 1.26+, and `ffmpeg` on PATH (the decode pipeline's
 sole external binary). The native virtual camera backends additionally require
@@ -170,25 +183,70 @@ The MF source CLSID must be registered machine-wide (HKLM): FrameServer runs as
 `NT AUTHORITY\LocalService`, which only sees machine-wide COM classes. The
 verify script does this for you via an elevated regsvr32.
 
+## Installer
+
+One Inno Setup installer builds and packages everything for a normal user
+double-click:
+
+```powershell
+powershell -File scripts\build-installer.ps1     # -SkipBuild to reuse current binaries
+#   → bin\MyCamSetup.exe
+```
+
+`MyCamSetup.exe` (elevated, UAC) installs to `Program Files\MyCam` and:
+
+- copies `mycam.exe`, `mycamfilter.ax`, `mycamsource.dll`, `vcam-register.exe`;
+- registers the DirectShow filter machine-wide (HKLM mirror of its per-user
+  `WriteReg` keys — needed because the app runs elevated);
+- registers the MF source CLSID machine-wide (HKLM) and creates the persistent
+  "MyCam Camera" device via `vcam-register.exe`;
+- starts `FrameServer` + `FrameServerMonitor` before creating the device
+  (`IMFVirtualCamera::Start` fails without them);
+- adds Start-menu/desktop shortcuts (desktop is optional) — `mycam.exe`
+  carries a `requireAdministrator` manifest so it prompts for elevation on
+  launch from any launcher.
+
+Uninstall reverses all of it: removes the device, unregisters both DLLs, stops
+the FrameServer services, and deletes the HKLM keys.
+
+`installer/installer.iss` is the Inno script; `scripts/build-installer.ps1`
+builds the three artifacts (unless `-SkipBuild`), sanity-checks them, and
+compiles via ISCC. Inno Setup 6 is auto-installed by
+`scripts/install-tools.ps1` (or pass `-SkipInno`).
+
+`scripts/verify-installer.ps1` is the repeatable end-to-end check: it installs
+`bin\MyCamSetup.exe` silently (UAC), verifies the shipped files, the HKLM/HKCU
+DirectShow registration, the MF CLSID, both Camera Frame Server services, the
+MF virtual camera (`vcam-register -check`), and that the DirectShow capture
+device enumerates exactly the way OBS enumerates it (`ds-check.exe` — system
+device enumerator over `CLSID_VideoInputDeviceCategory`, filter instantiation,
+`IAMStreamConfig` pin), then uninstalls to leave the machine clean.
+
 ## Scripts
 
 | Script | What it does |
 | --- | --- |
-| `scripts/install-tools.ps1` | Provisions the toolchain (VS2022 Build Tools + Desktop C++ + Windows 11 SDK 10.0.26100, Go, ffmpeg) via winget. Idempotent; run elevated. Flags: `-SkipVs`, `-SkipGo`, `-SkipFfmpeg` |
-| `scripts/build-vcam.ps1` | Builds the DirectShow filter → `vcam-filter\build\mycamfilter.ax`. Flags: `-Debug` |
-| `scripts/build-vcam-mf.ps1` | Builds the MF media source → `vcam-mf\build\mycamsource.dll`. Flags: `-Debug` |
+| `scripts/install-tools.ps1` | Provisions the toolchain (VS2022 Build Tools + Desktop C++ + Windows 11 SDK 10.0.26100, Go, ffmpeg, Inno Setup 6) via winget. Idempotent; run elevated. Flags: `-SkipVs`, `-SkipGo`, `-SkipFfmpeg`, `-SkipInno` |
+| `scripts/build-mycam.ps1` | Builds the Go PC companion → `bin\mycam.exe` (embeds a `requireAdministrator` manifest via go-winres). Flags: `-Debug` |
+| `scripts/build-vcam.ps1` | Builds the DirectShow filter → `vcam-filter\build\mycamfilter.ax` and the OBS-style enumeration check → `vcam-filter\build\ds-check.exe`. Flags: `-Debug`, `-SkipFilter` (skip the filter rebuild — a DirectShow consumer process may lock the .ax — and build only `ds-check.exe`) |
+| `scripts/build-vcam-mf.ps1` | Builds the MF media source → `vcam-mf\build\mycamsource.dll` and the device helper → `vcam-mf\build\vcam-register.exe`. Self-heals the locked FrameServer DLL by restarting the service (elevated). Flags: `-Debug` |
+| `scripts/build-installer.ps1` | Builds all three artifacts (unless `-SkipBuild`), sanity-checks them, then compiles the Inno script → `bin\MyCamSetup.exe`. Flags: `-SkipBuild` |
+| `scripts/verify-installer.ps1` | End-to-end installer verification: silent-installs `bin\MyCamSetup.exe` (elevated), then verifies files, the HKLM/HKCU DirectShow registration, the MF CLSID, both Camera Frame Server services, MF device enumeration (`vcam-register -check`), and OBS-style DirectShow enumeration (`ds-check.exe`), then uninstalls by default. Flags: `-SkipBuild`, `-KeepInstalled` |
+| `scripts/build-android.ps1` | Builds the Android debug APK → `android\app\build\outputs\apk\debug\app-debug.apk`, and copies it into `bin\` when that folder exists (same place as `bin\mycam.exe`). Flags: `-Install`, `-Clean`, `-Release`, `-SkipProvision` |
 | `scripts/verify-vcam.ps1` | One-command DirectShow verification: builds + per-user registers the filter, builds the Go ring producer (`tmp\ringwriter.exe`) and the frame-flow harness (`smoketest.exe`), starts the producer, runs the harness (filter→renderer graph, ≥75 frames in 3s, non-black ring content), reports PASS/FAIL. Flags: `-Build`, `-KeepProducer` |
 | `scripts/verify-vcam-mf.ps1` | One-command MF verification: builds the source DLL, registers its CLSID machine-wide (elevated, UAC), registers + activates the "MyCam Camera" device via `MFCreateVirtualCamera`, builds and runs the in-process harness (`mf-smoketest.exe`, 12 full 1280×720 YUY2 frames), reports PASS/FAIL. Device is left registered for real-app checks. Flags: `-Build`, `-KeepProducer`, `-RemoveDevice` |
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\verify-vcam.ps1
 powershell -ExecutionPolicy Bypass -File scripts\verify-vcam-mf.ps1
+powershell -ExecutionPolicy Bypass -File scripts\verify-installer.ps1
 ```
 
-Both verify scripts exit nonzero on failure. The DirectShow harness requires
+All verify scripts exit nonzero on failure. The DirectShow harness requires
 the filter to be registered; the MF harness verifies the full
 `IMFMediaSourceEx`/`IMFGetService`/`IKsControl`/`IMFSampleAllocatorControl`
-contract, stream attributes, presentation descriptor, and real ring content.
+contract, stream attributes, presentation descriptor, and real ring content;
+the installer check is described in the [Installer](#installer) section.
 
 ## Tests
 

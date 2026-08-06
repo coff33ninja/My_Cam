@@ -7,12 +7,13 @@
 #   * Go 1.26+  -- needed by scripts\verify-vcam*.ps1 (ring producer) and
 #     `go build ./cmd/mycam`.
 #   * ffmpeg  -- the decode pipeline's sole external binary; must be on PATH.
+#   * Inno Setup 6  -- compiles the Windows installer (scripts\build-installer.ps1).
 #
 # Requires an elevated shell (the VS workload and machine-wide registration
 # paths need admin) and winget (Windows 10 1809+ / Windows 11).
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts\install-tools.ps1
-# Flags:  -SkipVs / -SkipGo / -SkipFfmpeg to skip any one tool.
+# Flags:  -SkipVs / -SkipGo / -SkipFfmpeg / -SkipInno to skip any one tool.
 #
 # After this completes, run scripts\build-vcam.ps1 and scripts\build-vcam-mf.ps1
 # (then scripts\verify-vcam*.ps1) as described in README.md.
@@ -20,7 +21,8 @@
 param(
     [switch]$SkipVs,
     [switch]$SkipGo,
-    [switch]$SkipFfmpeg
+    [switch]$SkipFfmpeg,
+    [switch]$SkipInno
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,6 +72,18 @@ function Test-Ffmpeg {
     return $false
 }
 
+function Test-InnoSetup {
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { Write-Host "  Inno Setup found: $($cmd.Source)"; return $true }
+    $paths = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+    )
+    $hit = $paths | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($hit) { Write-Host "  Inno Setup found: $hit"; return $true }
+    return $false
+}
+
 $failures = @()
 
 # --- 1. Visual Studio 2022 Build Tools + Desktop C++ workload + Windows 11 SDK ---
@@ -109,6 +123,17 @@ if ($SkipFfmpeg) {
     Write-Host '== Installing ffmpeg =='
     & winget install --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements
     if ($LASTEXITCODE -ne 0) { $failures += "winget install Gyan.FFmpeg (exit $LASTEXITCODE)" }
+}
+
+# --- 4. Inno Setup (compiles the Windows installer) -------------------------------
+if ($SkipInno) {
+    Write-Host '== Skipping Inno Setup (-SkipInno) =='
+} elseif (Test-InnoSetup) {
+    Write-Host '== Inno Setup already installed =='
+} else {
+    Write-Host '== Installing Inno Setup 6 =='
+    & winget install --id JRSoftware.InnoSetup --accept-source-agreements --accept-package-agreements
+    if ($LASTEXITCODE -ne 0) { $failures += "winget install JRSoftware.InnoSetup (exit $LASTEXITCODE)" }
 }
 
 Write-Host ''

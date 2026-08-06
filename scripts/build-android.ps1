@@ -13,7 +13,8 @@
 #   -Install additionally needs a device/emulator connected via adb
 #     (USB debugging enabled and authorized)
 #
-# Outputs android\app\build\outputs\apk\debug\app-debug.apk (~50 MB)
+# Outputs android\app\build\outputs\apk\debug\app-debug.apk (~50 MB), and if a
+# bin\ folder exists (e.g. after scripts\build-mycam.ps1) also copies it there.
 #
 # Flags:
 #   -Install        build + `adb install -r` + launch MainActivity on the first device
@@ -164,6 +165,16 @@ Write-Host "Built: $apk ($mb MB)"
 
 if ($Release) {
     Write-Host 'WARNING: release APK is unsigned and cannot be installed until signed.'
+}
+
+# --- copy to bin\ (same place as bin\mycam.exe) ---------------------------------
+$bin = Join-Path $root 'bin'
+if (Test-Path $bin) {
+    $apkCopy = Join-Path $bin (Split-Path $apk -Leaf)
+    Copy-Item -LiteralPath $apk -Destination $apkCopy -Force
+    Write-Host "Copied: $apkCopy"
+} else {
+    Write-Host "  (no bin\ folder — skipped copy; run scripts\build-mycam.ps1 first to create it)"
 }
 
 # --- optional install ----------------------------------------------------------

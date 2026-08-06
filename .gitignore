@@ -21,3 +21,4 @@ vcam-mf/*.exp
 vcam-mf/build/
 *.obj
 .jdk/
+cmd/mycam/rsrc_windows_*.syso
