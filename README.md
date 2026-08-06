@@ -9,11 +9,23 @@ Camera-first, local-first. The full contract is in `docs/SPEC.md`.
 
 ## Status
 
-The Android app now exists as a full implementation under `android/` (CameraX
-capture, WebRTC H.264 transport, control channel, QR pairing, capability probe,
-telemetry) and compiles cleanly, but has not been run on a physical device yet.
-Until an on-device pass, `mycam-sender` (an x264 test pattern over WebRTC)
-stands in for the phone in live tests.
+The Android app under `android/` is a full implementation (CameraX capture,
+WebRTC H.264 transport, control channel, QR pairing, capability probe,
+telemetry) and has been device-verified: launch, QR pairing, streaming, and
+control all work on a real phone over local Wi-Fi. There are still stutters at
+1080p/4K — the phone-side encode path caps at 1–3 fps there (a per-frame CPU
+copy chain; under investigation, see `docs/STATUS.md` §2.2) — while 720p holds
+~30 fps. The PC companion is hard-capped at 720p output (fixed vcam ring +
+decode scale, `docs/STATUS.md` §2.2 fix plan #5), but that is an
+output-resolution cap, not a frame-rate limit: measured on the work PC
+(2c/4t Pentium), the live decode→scale→MJPEG chain sustains 40–116 fps from
+240p through 4K — only 8K (17 fps) exceeds the box's decode budget — so every
+quality the phone actually sends stays ahead of the 30 fps target
+(`scripts/test-pc-capabilities.ps1` reproduces this on any machine and prints
+the host specs; hardware differs, e.g. the R7 2700X home PC has far more
+headroom). Router/AP quality matters on top of the phone-side bottleneck. `mycam-sender` (an x264 test
+pattern over WebRTC) remains as the deterministic sender for CI-style checks
+(see `docs/STATUS.md`).
 
 What works today, verified live:
 
@@ -59,7 +71,7 @@ receiver decodes and publishes YUY2 frames into a named shared-memory ring
 | Path | What it is |
 | --- | --- |
 | `cmd/mycam` | PC companion: receiver + signaling + dashboard + diagnostics |
-| `cmd/mycam-sender` | Test-pattern sender (stands in for the Android app) |
+| `cmd/mycam-sender` | Test-pattern sender (deterministic CI-style checks; the phone is device-verified) |
 | `internal/receiver` | WebRTC sessions, ffmpeg decode, ring publish, standby idle feed |
 | `internal/signaling` | HTTP/WebSocket server: pairing tokens, QR, SDP relay, control API |
 | `internal/virtualcam` | `MyCamVcam` ring, test-card renderer, ring C header contract |
@@ -135,7 +147,13 @@ appears over the preview), or open a `mycam://pair?...` link. The **PCs**
 settings screen stores multiple pairing targets so you can reconnect to any PC
 without re-scanning. The camera streams at 1920×1080@30 (H.264, continuous
 autofocus, 10 Mbps encoder ceiling) and the feed stays upright in both portrait
-and landscape. Device verification is pending (see `docs/STATUS.md`).
+and landscape. Device-verified on a real phone; on-device status and remaining
+device work are tracked in `docs/STATUS.md`. There are still stutters at
+1080p/4K from the phone-side encode path (1–3 fps, STATUS §2.2); 720p holds
+~30 fps. The PC companion caps output at 720p (fixed vcam ring + decode scale,
+§2.2 fix plan #5) but keeps up frame-rate-wise on tested hardware (see
+`scripts/test-pc-capabilities.ps1`). Router/AP quality affects the feed on top
+of both.
 
 ## Virtual camera
 
@@ -232,6 +250,7 @@ device enumerator over `CLSID_VideoInputDeviceCategory`, filter instantiation,
 | `scripts/build-vcam-mf.ps1` | Builds the MF media source → `vcam-mf\build\mycamsource.dll` and the device helper → `vcam-mf\build\vcam-register.exe`. Self-heals the locked FrameServer DLL by restarting the service (elevated). Flags: `-Debug` |
 | `scripts/build-installer.ps1` | Builds all three artifacts (unless `-SkipBuild`), sanity-checks them, then compiles the Inno script → `bin\MyCamSetup.exe`. Flags: `-SkipBuild` |
 | `scripts/verify-installer.ps1` | End-to-end installer verification: silent-installs `bin\MyCamSetup.exe` (elevated), then verifies files, the HKLM/HKCU DirectShow registration, the MF CLSID, both Camera Frame Server services, MF device enumeration (`vcam-register -check`), and OBS-style DirectShow enumeration (`ds-check.exe`), then uninstalls by default. Flags: `-SkipBuild`, `-KeepInstalled` |
+| `scripts/test-pc-capabilities.ps1` | Benchmarks whether THIS PC can sustain the negotiated source qualities through the companion's live decode→scale→MJPEG chain. Reproduces the exact `decode.go` ffmpeg pipeline against synthetic H.264 sources at 240p/360p/480p/720p/1080p/2K/4K/8K, prints the host specs (CPU, cores, RAM, GPU, disk, network), and reports sustained fps + PASS/FAIL per quality (target ≥ 30 fps). Answers "is the PC the bottleneck?" on any hardware. Flags: `-Qualities` (e.g. `1080p,4K`), `-Seconds`, `-KeepFiles`, `-Debug`, `-SkipSpecs` |
 | `scripts/build-android.ps1` | Builds the Android debug APK → `android\app\build\outputs\apk\debug\app-debug.apk`, and copies it into `bin\` when that folder exists (same place as `bin\mycam.exe`). Flags: `-Install`, `-Clean`, `-Release`, `-SkipProvision` |
 | `scripts/verify-vcam.ps1` | One-command DirectShow verification: builds + per-user registers the filter, builds the Go ring producer (`tmp\ringwriter.exe`) and the frame-flow harness (`smoketest.exe`), starts the producer, runs the harness (filter→renderer graph, ≥75 frames in 3s, non-black ring content), reports PASS/FAIL. Flags: `-Build`, `-KeepProducer` |
 | `scripts/verify-vcam-mf.ps1` | One-command MF verification: builds the source DLL, registers its CLSID machine-wide (elevated, UAC), registers + activates the "MyCam Camera" device via `MFCreateVirtualCamera`, builds and runs the in-process harness (`mf-smoketest.exe`, 12 full 1280×720 YUY2 frames), reports PASS/FAIL. Device is left registered for real-app checks. Flags: `-Build`, `-KeepProducer`, `-RemoveDevice` |

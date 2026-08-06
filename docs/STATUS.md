@@ -85,6 +85,27 @@ The reference design is GlideX's: feed MediaCodec **from a camera Surface**
 (zero-copy, encoder consumes sensor output directly) instead of a CPU YUV
 round-trip. That is how the same phone sustains 1080p60.
 
+**Companion conversion is NOT the fps bottleneck (measured 2026-08-06).**
+The PC's live decode→scale→MJPEG chain has ample headroom even on the work PC
+(Pentium Gold G5400, 2c/4t): the exact `decode.go` ffmpeg commands, both stages
+concurrent, sustained **64.7 fps from a 1080p source** and **43.6 fps from a 4K
+source**, both downscaled to 720p (feed-as-fast-as-possible bench). The fixed
+720p output is an *output-resolution* cap, not a frame-rate limiter — when the
+phone actually delivers 30 fps, the ring publishes them. With only ~3.5 fps
+arriving over a healthy link (0% loss, RTT 2–8 ms), the input itself is the
+limiter, which is what §2.2's phone-side investigation targets.
+
+PC capability varies by machine — the home PC (R7 2700X, 8c/16t) has far more
+headroom than the 2c/4t work box, and a weak/older laptop could be the limiter
+instead. `scripts\test-pc-capabilities.ps1` reproduces the companion's exact
+decode→scale→MJPEG chain against synthetic H.264 sources at
+240p/360p/480p/720p/1080p/2K/4K/8K (default), prints the host specs (CPU,
+cores, RAM, GPU, disk, network) for cross-machine comparison, and reports
+whether THIS machine sustains ≥30 fps per quality. On the work PC all qualities
+pass except 8K (17.4 fps — the 2c/4t Pentium's decode budget is the limit
+there). The script answers "is the PC the bottleneck?" on any hardware in
+seconds.
+
 **Fix plan (next):**
 1. Log which encoder is actually used (`MediaCodecVideoEncoder` hardware vs
    OpenH264) and prefer hardware-only (drop `enableOpenH264`, or verify HW
@@ -99,6 +120,12 @@ round-trip. That is how the same phone sustains 1080p60.
  4. Parked separately: manual quality override (Manual vs Dynamic, dashboard
     HTML + Android settings) so a user can pin a preset and stop the auto loop
     from rebinding/stalling the feed.
+5. **Companion output cap (PC side):** the vcam ring and decode pipeline are
+   fixed at 1280×720 regardless of the negotiated source, so the PC discards
+   everything above 720p even if the phone delivers it. Resize the ring/decode
+   pipeline to match the negotiated step (re-create the vcam at the step's
+   WxH and restart ffmpeg with the new scale target) so the output follows the
+   phone gracefully. See §5.1.
 
 ## 2.3 Roadmap — quality control enhancements (captured 2026-08-06)
 
@@ -200,7 +227,7 @@ Ideas from the session, ordered roughly by dependency. None started yet.
 | Binary | Source | What it does |
 | --- | --- | --- |
 | `mycam` | `cmd/mycam/main.go` | PC companion: receiver manager + signaling server + dashboard + diagnostics. Flags: `-host`, `-port` (0=auto), `-db` |
-| `mycam-sender` | `cmd/mycam-sender/main.go` | Test-pattern sender (stands in for the Android app). Flags: `-url`, `-w`, `-h`, `-fps`, plus quality/audio/torch/source controls |
+| `mycam-sender` | `cmd/mycam-sender/main.go` | Test-pattern sender (deterministic CI-style checks; the phone is device-verified). Flags: `-url`, `-w`, `-h`, `-fps`, plus quality/audio/torch/source controls |
 | `app-debug.apk` | `android/` (Gradle) | Android app — capture + WebRTC + control. Built by `scripts\build-android.ps1`; device-verified on one device (§5) |
 
 ## 4. Module inventory (PC, Go)
@@ -242,6 +269,10 @@ Build: `powershell -File scripts\build-android.ps1` (or `cd android && .\gradlew
 - Pairing → signaling → WebRTC stream → control round-trip verified on the LAN.
 - Camera switch, torch, zoom, and quality changes work via the control channel while streaming.
 - Foreground service keeps the capture alive across activity transitions.
+- **Stutter/cap is two-sided: phone encode path + companion output.**
+  - *Phone:* on a healthy link (RTT 2–8 ms, 0% loss, RSSI −39 to −50 dBm) the phone sustains only 1–3 fps at 1080p/4K — a per-frame CPU copy chain (`ImageProxy → I420 → native` plus output-rotation copies), under investigation in §2.2. 720p holds ~30 fps.
+  - *Companion:* the PC output is hard-capped at 720p regardless of the negotiated source — the vcam ring is created fixed at 1280×720 (`internal/receiver/session.go` `newSession`) and the ffmpeg decode pipeline's `scale` filter downscales every negotiated resolution (up to 4K from the capability-report ladder) to it. Even a phone that sustained 1080p would be downscaled to 720p at the ring. The ladder comment explicitly says "The output target (vcam) is unchanged." It should instead resize the ring/decode pipeline to match the negotiated step (see §2.2 fix plan).
+  - Router/AP quality is a secondary factor on top of both: a weak/flaky AP stalls the feed further and the adaptive quality engine steps in (see §2.1).
 - **Rotation lock works** — after a full app reinstall the locked/unlocked behavior is correct on this device (the earlier misbehavior was a stale install, not a code bug).
 - **Connection loss ends badly.** When the app loses the connection to the PC server (PC sleeps, app restarts, Wi-Fi blip, signaling drop), the app closes/crashes instead of waiting for a new server or a refreshed session. `fail()` disposes the WebRTC native factory while the CameraX analyzer is still pushing frames into the disposed `videoSource` (process death). See §5.2 "Connection loss" — fix in progress.
 
