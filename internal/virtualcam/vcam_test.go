@@ -309,3 +309,55 @@ func TestSecondWriterInheritsReservation(t *testing.T) {
 		t.Fatalf("SetResolution within inherited capacity: %v", err)
 	}
 }
+
+// TestSetFPS verifies the frame rate can be re-negotiated mid-session without
+// touching the geometry or capacity — the dynamic half of the output contract
+// (ADR-005 §1.3) that the quality loop uses to follow the source ladder.
+func TestSetFPS(t *testing.T) {
+	name := fmt.Sprintf("MyCamVcam_fps_%d", time.Now().UnixNano())
+	w, err := New(name, Config{Width: 1920, Height: 1080, FPS: 60, MaxWidth: 1920, MaxHeight: 1080})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	if w.FPS() != 60 {
+		t.Fatalf("initial FPS = %d, want 60", w.FPS())
+	}
+
+	// Downgrade: fps follows the degraded source step, geometry and capacity
+	// unchanged.
+	if err := w.SetFPS(30); err != nil {
+		t.Fatalf("SetFPS(30): %v", err)
+	}
+	if w.FPS() != 30 {
+		t.Fatalf("FPS after downgrade = %d, want 30", w.FPS())
+	}
+	if w.Width() != 1920 || w.Height() != 1080 || w.FrameBytes() != 1920*1080*2 {
+		t.Fatalf("geometry changed with fps: %dx%d frameBytes %d",
+			w.Width(), w.Height(), w.FrameBytes())
+	}
+
+	// Consumers see the updated fps on the next frame.
+	frame := make([]byte, w.FrameBytes())
+	if err := w.Write(frame); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	r, err := Open(name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer r.Close()
+	got, err := r.Latest()
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if got.FPS != 30 {
+		t.Fatalf("consumer FPS = %d, want 30", got.FPS)
+	}
+
+	// Invalid fps is rejected.
+	if err := w.SetFPS(0); err == nil {
+		t.Fatalf("SetFPS(0) should fail")
+	}
+}

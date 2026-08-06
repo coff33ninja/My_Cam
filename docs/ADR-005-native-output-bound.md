@@ -90,6 +90,17 @@ is created at that bound before decoding begins.
   stays bounded by the reservation. `decode.go`'s scale target and
   `yuy2Sink.frameBytes` must be built from the bound (they already read the
   writer's geometry, so binding them to the bound-created writer suffices).
+- The decode `scale` filter applies **no `fps=` normalization** — the output
+  frame rate passes through the source, and the session syncs the ring header
+  fps to each applied ladder step after a successful `set_quality`
+  (`Writer.SetFPS`). Forcing `fps=<bound>` duplicates degraded sources and
+  falsifies the PC decode-budget measurement (`sink.FPS()`), which defeats the
+  graceful-degradation loop.
+- The decode `scale` filter **never upscales**: `min(iw,W)/min(ih,H)` makes the
+  bound a downscale-only ceiling, so a source degraded below the bound is
+  delivered at native size centered on the bound canvas (pad) instead of
+  fabricated up to it. The pipeline only downsizes or passes through; it never
+  invents pixels (the YouTube-auto analogue of the adaptive quality loop).
 - Idle feed renders at the last session bound (test card resize on handoff).
 - Implementation order (incremental): (1) bound selection, (2) ring created at
   the bound, (3) decoder scale + sink follow, (4) idle feed adopts last

@@ -75,7 +75,15 @@ func newH264Decoder(frames *FrameStore, vw *virtualcam.Writer) (*H264Decoder, er
 	if vw != nil {
 		w, h, fps = vw.Width(), vw.Height(), vw.FPS()
 	}
-	scaled := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d", w, h, w, h, fps)
+	// No fps filter: the output frame rate passes through the source, so the
+	// ring header (synced by the session to the current ladder step) stays
+	// honest when the quality controller steps the source down or up
+	// (ADR-005 §1.3 — the bound's fps is a ceiling, not a forcing function).
+	// No upscaling either: min(iw,W)/min(ih,H) makes the bound a downscale-only
+	// ceiling — a degraded 720p source is delivered at native 720p centered on
+	// the bound canvas instead of being fabricated up to it. The pipeline never
+	// invents pixels; it only downsizes or passes through (YouTube-style auto).
+	scaled := fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:flags=lanczos,pad=%d:%d:(ow-iw)/2:(oh-ih)/2", w, h, w, h)
 
 	dec := exec.Command("ffmpeg",
 		"-hide_banner", "-loglevel", "error",

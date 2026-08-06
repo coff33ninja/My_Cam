@@ -134,6 +134,17 @@ seconds.
     (`session.go` `applyOutputBound`, clamped to the reservation); `OnTrack`
     waits for that bound before building the decoder; and the idle feed adopts
     the last session geometry and fps each tick (`idlefeed.go`).
+    **Correction (2026-08-06):** the decode `scale` filter no longer forces
+    `fps=<bound>` — that normalized/duplicated the source to the bound's rate
+    instead of degrading gracefully. The filter now passes the source frame
+    rate through, and the session syncs the ring header fps to each applied
+    ladder step after a successful `set_quality` (`Writer.SetFPS`,
+    `feedQuality`), so a 60→30 source downgrade drops the consumer's pace to
+    30 instead of feeding it duplicated 60fps frames (ADR-005 §1.3 was always
+    this; the code now matches). `applyOutputBound` also runs exactly once via
+    an atomic CAS — a later report with a different ladder top can no longer
+    re-flip the session's output geometry mid-session (consumer media type is
+    fixed at graph build).
 
 ## 2.3 Roadmap — quality control enhancements (captured 2026-08-06)
 

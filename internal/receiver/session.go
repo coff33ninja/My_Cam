@@ -70,6 +70,12 @@ type Session struct {
 	// session's output bound, not the pre-report default (ADR-005).
 	reportReady chan struct{}
 
+	// boundApplied is set exactly once, by the first report that fixes the
+	// session's output bound (ADR-005). Later reports renegotiate only the
+	// source ladder; the output WxH must never flip mid-session (consumer
+	// media type is fixed at graph build).
+	boundApplied atomic.Bool
+
 	// OnReport is called with each new capability report; the server uses it
 	// to persist profiles.
 	onReport func(*control.CapabilityReport)
@@ -482,9 +488,14 @@ func VcamConfig() virtualcam.Config {
 
 // applyOutputBound sets the session's output bound once, from the ladder's top
 // step (the negotiated native size, ADR-005). The bound is clamped to the ring
-// reservation; beyond that the decode scale filter absorbs the source.
+// reservation; beyond that the decode scale filter absorbs the source. Only the
+// first report fixes the bound — later reports renegotiate the source ladder,
+// never the output geometry (consumer media type is fixed at graph build).
 func (s *Session) applyOutputBound(ladder []quality.Step) {
 	if len(ladder) == 0 {
+		return
+	}
+	if !s.boundApplied.CompareAndSwap(false, true) {
 		return
 	}
 	top := ladder[0]
@@ -561,6 +572,19 @@ func (s *Session) feedQuality(in quality.Input) {
 	}
 	if err := s.SendCommand(control.Msg{Type: control.TypeSetQuality, Params: params}); err != nil {
 		log.Printf("session %s: quality command: %v", s.ID, err)
+		return
+	}
+	// ADR-005 §1.3: the output bound (WxH) is fixed per session, but the frame
+	// rate is fully dynamic — the ring header fps follows the source ladder so
+	// consumers pace honestly instead of being forced to the bound. Only sync
+	// after the command reached the phone so the ring never drifts from the
+	// step the source is actually on.
+	if s.vcam != nil && s.vcam.FPS() != step.FPS {
+		if err := s.vcam.SetFPS(step.FPS); err != nil {
+			log.Printf("session %s: fps sync to %d: %v", s.ID, step.FPS, err)
+		} else {
+			log.Printf("session %s: output fps synced to source step %d", s.ID, step.FPS)
+		}
 	}
 }
 

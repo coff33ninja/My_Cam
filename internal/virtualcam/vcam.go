@@ -298,6 +298,19 @@ func (w *Writer) SetResolution(width, height, fps int) error {
 	return nil
 }
 
+// SetFPS updates only the advertised frame rate, leaving the geometry
+// unchanged. The output resolution bound is fixed per session (ADR-005), but
+// the frame rate is fully dynamic: consumers re-read the header's fps every
+// frame, so the header can follow the source ladder as it degrades or recovers
+// (ADR-005 §1.3). Safe to call mid-session, unlike SetResolution.
+func (w *Writer) SetFPS(fps int) error {
+	if fps <= 0 {
+		return fmt.Errorf("vcam: invalid fps %d", fps)
+	}
+	w.hdr.fps = uint32(fps)
+	return nil
+}
+
 // Close unmaps the view and closes the mapping handle.
 func (w *Writer) Close() error {
 	var err error
