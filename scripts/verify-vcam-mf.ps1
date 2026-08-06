@@ -56,10 +56,11 @@ $dll      = Join-Path $out 'mycamsource.dll'
 $exe      = Join-Path $out 'mf-smoketest.exe'
 $register = Join-Path $out 'vcam-register.exe'
 $writer   = Join-Path $root 'tmp\ringwriter.exe'
-$vcvars   = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+$vcvars   = if ($vs) { Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat' } else { $null }
 $clsidKey = 'HKLM:\SOFTWARE\Classes\CLSID\{ED86EA1F-7950-407B-8C14-1FE40FD3A7C6}'
 
-if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found: $vcvars (install VS2022 Desktop C++ workload)" }
+if (-not $vcvars -or -not (Test-Path $vcvars)) { throw "vcvars64.bat not found (install VS2022 Desktop C++ workload)" }
 
 function Invoke-Vc([string]$cmdline) {
     $inner = "`"$vcvars`" && $cmdline"

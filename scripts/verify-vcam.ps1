@@ -36,9 +36,10 @@ $ax     = Join-Path $out 'mycamfilter.ax'
 $strm   = Join-Path $dir 'strmbase.lib'
 $exe    = Join-Path $out 'smoketest.exe'
 $writer = Join-Path $root 'tmp\ringwriter.exe'
-$vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+$vcvars = if ($vs) { Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat' } else { $null }
 
-if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found: $vcvars (install VS2022 Desktop C++ workload)" }
+if (-not $vcvars -or -not (Test-Path $vcvars)) { throw "vcvars64.bat not found (install VS2022 Desktop C++ workload)" }
 
 function Invoke-Vc([string]$cmdline) {
     $inner = "`"$vcvars`" && $cmdline"
@@ -58,6 +59,28 @@ if ($Build -or -not (Test-Path $ax)) {
 Write-Host "== Registering filter =="
 & cmd /c "regsvr32 /s `"$ax`"" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed (exit $LASTEXITCODE): $ax" }
+
+# Elevated processes cannot activate per-user (HKCU) COM classes, and the
+# ring producer below needs SeCreateGlobalPrivilege (requires elevation).
+# When running as admin, mirror the per-user registration into HKLM so the
+# elevated smoke test can CoCreateInstance the filter.
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($admin) {
+    Write-Host "== Mirroring registration to HKLM (elevated run) =="
+    $clsid  = '{6E0A3B2C-8D41-4F7A-9C5B-1E2F3A4B5C6D}'
+    $dll    = (Get-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\InprocServer32" -Name '(default)').'(default)'
+    $thread = (Get-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\InprocServer32" -Name 'ThreadingModel').ThreadingModel
+    $hkBase = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\$clsid"
+    New-Item -Path $hkBase -Force | Out-Null
+    New-Item -Path "$hkBase\InprocServer32" -Force | Out-Null
+    Set-ItemProperty -Path "$hkBase\InprocServer32" -Name '(default)' -Value $dll
+    Set-ItemProperty -Path "$hkBase\InprocServer32" -Name 'ThreadingModel' -Value $thread
+    Set-ItemProperty -Path $hkBase -Name 'FriendlyName' -Value 'MyCam Camera'
+    $inst = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\$clsid"
+    New-Item -Path $inst -Force | Out-Null
+    Set-ItemProperty -Path $inst -Name 'CLSID' -Value $clsid
+    Set-ItemProperty -Path $inst -Name 'FriendlyName' -Value 'MyCam Camera'
+}
 
 # 3a. Ring producer (Go).
 Write-Host "== Building ring producer =="

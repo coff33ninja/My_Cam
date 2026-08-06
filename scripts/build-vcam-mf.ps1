@@ -19,9 +19,10 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $dir  = Join-Path $root 'vcam-mf'
 $out  = Join-Path $dir 'build'
-$vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+$vcvars = if ($vs) { Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat' } else { $null }
 
-if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found: $vcvars (install VS2022 Desktop C++ workload)" }
+if (-not $vcvars -or -not (Test-Path $vcvars)) { throw "vcvars64.bat not found (install VS2022 Desktop C++ workload)" }
 
 # /MT = static CRT so the DLL is self-contained inside FrameServer's process.
 $crt = if ($Debug) { '/MTd /Od /Zi' } else { '/MT /O1' }
