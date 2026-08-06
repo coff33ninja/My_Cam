@@ -95,6 +95,16 @@ sole external binary). The native virtual camera backends additionally require
 MSVC — Visual Studio 2022 (Community is fine) with the Desktop C++ workload and
 a Windows 10/11 SDK (10.0.26100.0 verified).
 
+One command provisions the whole toolchain (VS2022 Build Tools + Desktop C++
+workload + Windows 11 SDK 10.0.26100, Go, ffmpeg) — idempotent, skips what's
+already installed. Run it elevated (admin shell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-tools.ps1
+```
+
+Flags: `-SkipVs`, `-SkipGo`, `-SkipFfmpeg` to skip any one tool.
+
 ### Android app
 
 ```powershell
@@ -164,6 +174,7 @@ verify script does this for you via an elevated regsvr32.
 
 | Script | What it does |
 | --- | --- |
+| `scripts/install-tools.ps1` | Provisions the toolchain (VS2022 Build Tools + Desktop C++ + Windows 11 SDK 10.0.26100, Go, ffmpeg) via winget. Idempotent; run elevated. Flags: `-SkipVs`, `-SkipGo`, `-SkipFfmpeg` |
 | `scripts/build-vcam.ps1` | Builds the DirectShow filter → `vcam-filter\build\mycamfilter.ax`. Flags: `-Debug` |
 | `scripts/build-vcam-mf.ps1` | Builds the MF media source → `vcam-mf\build\mycamsource.dll`. Flags: `-Debug` |
 | `scripts/verify-vcam.ps1` | One-command DirectShow verification: builds + per-user registers the filter, builds the Go ring producer (`tmp\ringwriter.exe`) and the frame-flow harness (`smoketest.exe`), starts the producer, runs the harness (filter→renderer graph, ≥75 frames in 3s, non-black ring content), reports PASS/FAIL. Flags: `-Build`, `-KeepProducer` |
