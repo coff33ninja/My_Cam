@@ -59,7 +59,11 @@ typedef struct MyCamVcmHeader {
     uint32_t fourcc;       // MYCAM_VCM_FOURCC_YUY2
     uint64_t producer_seq; // last committed write index
     uint64_t last_write_ms;// producer system epoch ms (UnixMilli) at last commit (watchdog)
-    uint8_t  reserved[MYCAM_VCM_HEADER_SIZE - 56];
+    uint32_t max_frame_bytes; // reserved mapping capacity for one frame slot
+                             // (ADR-005); always >= frame_bytes so a producer can
+                             // SetResolution up to this size without re-creating
+                             // the mapping. 0 means "no reservation" (legacy).
+    uint8_t  reserved[MYCAM_VCM_HEADER_SIZE - 64];
 } MyCamVcmHeader;
 
 #define MYCAM_VCM_SLOTS_OFFSET   MYCAM_VCM_HEADER_SIZE // 256
@@ -92,6 +96,7 @@ _Static_assert(offsetof(MyCamVcmHeader, slot_count) == 32, "slot_count offset");
 _Static_assert(offsetof(MyCamVcmHeader, fourcc) == 36, "fourcc offset");
 _Static_assert(offsetof(MyCamVcmHeader, producer_seq) == 40, "producer_seq offset");
 _Static_assert(offsetof(MyCamVcmHeader, last_write_ms) == 48, "last_write_ms offset");
+_Static_assert(offsetof(MyCamVcmHeader, max_frame_bytes) == 56, "max_frame_bytes offset");
 _Static_assert(offsetof(MyCamVcmSlot, seq) == 0, "slot seq offset");
 _Static_assert(offsetof(MyCamVcmSlot, ready) == 8, "slot ready offset");
 _Static_assert(MYCAM_VCM_FRAME_BASE == 304, "frame base offset");

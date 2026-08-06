@@ -120,13 +120,20 @@ seconds.
  4. Parked separately: manual quality override (Manual vs Dynamic, dashboard
     HTML + Android settings) so a user can pin a preset and stop the auto loop
     from rebinding/stalling the feed.
-5. **Companion output cap (PC side):** the vcam ring and decode pipeline are
-   fixed at 1280×720 regardless of the negotiated source, so the PC discards
-   everything above 720p even if the phone delivers it. **Decided (2026-08-06):
-   bound-then-native output (ADR-005).** Create the ring at the session's
-   native output bound (reserved so it never grows), bind the ffmpeg `scale`
-   target and `yuy2Sink` to the bound-created writer, keep fps dynamic
-   30–60+, and have the idle feed adopt the last session geometry. See §5.1.
+ 5. **Companion output cap (PC side):** the vcam ring and decode pipeline are
+    fixed at 1280×720 regardless of the negotiated source, so the PC discards
+    everything above 720p even if the phone delivers it. **Decided (2026-08-06):
+    bound-then-native output (ADR-005).** Create the ring at the session's
+    native output bound (reserved so it never grows), bind the ffmpeg `scale`
+    target and `yuy2Sink` to the bound-created writer, keep fps dynamic
+    30–60+, and have the idle feed adopt the last session geometry. See §5.1.
+    **Core implemented (2026-08-06):** the ring reserves one-frame capacity up
+    to 4K via a new `max_frame_bytes` header field (`vcam_ring.h`, `ring.go`,
+    `vcam.go` — `SetResolution` now validates against real capacity); the
+    session fixes its output bound once from the capability report's ladder top
+    (`session.go` `applyOutputBound`, clamped to the reservation); `OnTrack`
+    waits for that bound before building the decoder; and the idle feed adopts
+    the last session geometry and fps each tick (`idlefeed.go`).
 
 ## 2.3 Roadmap — quality control enhancements (captured 2026-08-06)
 
@@ -197,7 +204,8 @@ Ideas from the session, ordered roughly by dependency. None started yet.
      reported CBR/VBR modes; WebRTC congestion control still backs off below
      the ceiling when the link is saturated.
 7. **PC output target must follow the source — stop downscaling everything to
-   720p30.** **Decided (2026-08-06):** bound-then-native output (ADR-005).
+   720p30.** **Decided (2026-08-06); core implemented 2026-08-06** —
+   bound-then-native output (ADR-005), see §2.2 item 5 for the landed pieces.
    Today the receiver *always* outputs 1280×720@30 regardless of what the phone
    sends: `internal/receiver/decode.go` defaults (1280×720@30),
    `session.go:98` (`virtualcam.Config{Width: 1280, Height: 720, FPS: 30}`),

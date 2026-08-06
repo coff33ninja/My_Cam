@@ -33,10 +33,14 @@ type IdleCardCaption struct {
 // the card returns within one tick of the last session closing. SyncSeq()
 // re-aligns its frame sequence with the shared header on each write so the
 // reader's slot indexing never sees a stale counter.
+//
+// ADR-005: the card renders at the ring's current geometry (re-read every
+// tick), so after a session closes it adopts that session's output bound
+// instead of a hard-coded 720p — the ring's format stays stable across the
+// handoff boundary.
 type IdleFeed struct {
 	w       *virtualcam.Writer
 	card    *virtualcam.TestCard
-	fps     time.Duration
 	caption func() IdleCardCaption
 
 	mu    sync.Mutex
@@ -58,7 +62,6 @@ func NewIdleFeed(cfg virtualcam.Config) (*IdleFeed, error) {
 	return &IdleFeed{
 		w:    w,
 		card: virtualcam.NewTestCard(cfg.Width, cfg.Height),
-		fps:  time.Second / 30,
 		stop: make(chan struct{}),
 	}, nil
 }
@@ -80,10 +83,37 @@ func (f *IdleFeed) Start() {
 
 func (f *IdleFeed) run() {
 	defer f.wg.Done()
-	t := time.NewTicker(f.fps)
-	defer t.Stop()
-	buf := make([]byte, f.w.FrameBytes())
+	var t *time.Ticker
+	defer func() {
+		if t != nil {
+			t.Stop()
+		}
+	}()
+	// buf/card/rate track the ring's current geometry; they are rebuilt when a
+	// session's output bound (ADR-005) changes the header mid-run.
+	var buf []byte
+	var cardW, cardH, curFPS int
 	for {
+		// Re-read the shared header every tick: sessions move the bound via
+		// SetResolution and never restore 720p on close, so the card follows
+		// the last session's geometry (ADR-005 §1.5).
+		w, h, fps := f.w.Width(), f.w.Height(), f.w.FPS()
+		if fps <= 0 {
+			fps = 30
+		}
+		if w != cardW || h != cardH {
+			f.card = virtualcam.NewTestCard(w, h)
+			buf = make([]byte, w*h*2)
+			cardW, cardH = w, h
+			log.Printf("idle card: geometry adopted %dx%d (last session bound)", w, h)
+		}
+		if fps != curFPS {
+			if t != nil {
+				t.Stop()
+			}
+			t = time.NewTicker(time.Second / time.Duration(fps))
+			curFPS = fps
+		}
 		select {
 		case <-f.stop:
 			return

@@ -65,6 +65,11 @@ type Session struct {
 	// Report holds the latest phone capability report, guarded by mu.
 	report *control.CapabilityReport
 
+	// reportReady is closed once the first capability report has been applied
+	// (output bound set). OnTrack waits on it so the decoder is built at the
+	// session's output bound, not the pre-report default (ADR-005).
+	reportReady chan struct{}
+
 	// OnReport is called with each new capability report; the server uses it
 	// to persist profiles.
 	onReport func(*control.CapabilityReport)
@@ -95,19 +100,20 @@ func newSession(id string, m *Manager) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	vcam, err := virtualcam.New("", virtualcam.Config{Width: 1280, Height: 720, FPS: 30})
+	vcam, err := virtualcam.New("", VcamConfig())
 	if err != nil {
 		log.Printf("session %s: virtual camera disabled: %v", id, err)
 	}
 	s := &Session{
-		ID:      id,
-		manager: m,
-		pc:      pc,
-		frames:  NewFrameStore(),
-		asm:     &h264Assembler{},
-		vcam:    vcam,
-		load:    &diag.Sampler{},
-		quit:    make(chan struct{}),
+		ID:          id,
+		manager:     m,
+		pc:          pc,
+		frames:      NewFrameStore(),
+		asm:         &h264Assembler{},
+		vcam:        vcam,
+		reportReady: make(chan struct{}),
+		load:        &diag.Sampler{},
+		quit:        make(chan struct{}),
 	}
 	if q, err := quality.NewController(defaultLadder(), 0, quality.DefaultConfig()); err == nil {
 		s.q = q
@@ -126,6 +132,18 @@ func newSession(id string, m *Manager) (*Session, error) {
 		if track.Codec().MimeType != webrtc.MimeTypeH264 {
 			log.Printf("session %s: unsupported codec %s", s.ID, track.Codec().MimeType)
 			return
+		}
+		// Wait briefly for the capability report so the output bound is set
+		// before the decoder captures the ring geometry (ADR-005). The phone
+		// sends the report as soon as its control channel opens, normally
+		// before the first video frame; the timeout covers devices that never
+		// report (decoder then uses the current, pre-report geometry).
+		select {
+		case <-s.reportReady:
+		case <-s.quit:
+			return
+		case <-time.After(3 * time.Second):
+			log.Printf("session %s: no capability report before track; decoder uses current geometry", s.ID)
 		}
 		dec, err := newH264Decoder(s.frames, s.vcam)
 		if err != nil {
@@ -216,6 +234,12 @@ func newSession(id string, m *Manager) (*Session, error) {
 		s.control = newControlChannel(dc, func(r *control.CapabilityReport) {
 			s.setLadderFromReport(r)
 			s.mu.Lock()
+			if s.report == nil {
+				// First report: its output bound is now fixed for the session
+				// (ADR-005). Unblock OnTrack, which is waiting to build the
+				// decoder at that bound.
+				close(s.reportReady)
+			}
 			s.report = r
 			hook := s.onReport
 			s.mu.Unlock()
@@ -432,9 +456,60 @@ func defaultLadder() []quality.Step {
 	}
 }
 
+// maxOutputWidth/Height is the largest output bound the ring is reserved for
+// (ADR-005). Phones and IP cameras report up to 4K; the mapping is created
+// with this reservation once, so the bound never needs the ring re-created
+// mid-session. Reserving a 4K YUY2 frame (3 slots) costs ~50 MB of paged
+// virtual address space, which is committed only as frames are written.
+const (
+	maxOutputWidth  = 3840
+	maxOutputHeight = 2160
+)
+
+// VcamConfig is the shared ring geometry: the idle/initial 720p30 format,
+// reserved up to maxOutput so a session's native output bound (up to 4K) fits
+// inside the mapping created here (ADR-005). Used by both the idle feed and
+// every session so producers agree on one ring.
+func VcamConfig() virtualcam.Config {
+	return virtualcam.Config{
+		Width:     1280,
+		Height:    720,
+		FPS:       30,
+		MaxWidth:  maxOutputWidth,
+		MaxHeight: maxOutputHeight,
+	}
+}
+
+// applyOutputBound sets the session's output bound once, from the ladder's top
+// step (the negotiated native size, ADR-005). The bound is clamped to the ring
+// reservation; beyond that the decode scale filter absorbs the source.
+func (s *Session) applyOutputBound(ladder []quality.Step) {
+	if len(ladder) == 0 {
+		return
+	}
+	top := ladder[0]
+	w, h, fps := top.Width, top.Height, top.FPS
+	if w > maxOutputWidth {
+		w = maxOutputWidth
+	}
+	if h > maxOutputHeight {
+		h = maxOutputHeight
+	}
+	if s.vcam == nil {
+		return
+	}
+	if err := s.vcam.SetResolution(w, h, fps); err != nil {
+		log.Printf("session %s: output bound %dx%d@%d rejected: %v", s.ID, w, h, fps, err)
+		return
+	}
+	log.Printf("session %s: output bound set to %dx%d@%d (native, ADR-005)", s.ID, w, h, fps)
+}
+
 // setLadderFromReport builds the source-quality ladder from the first camera
 // of a capability report and replaces the session's controller (sustain-first:
-// start at the top of the ladder). The output target (vcam) is unchanged.
+// start at the top of the ladder). The first report also fixes the session's
+// output bound to the ladder top (ADR-005); later reports and mid-session
+// ladder steps renegotiate only the source.
 func (s *Session) setLadderFromReport(r *control.CapabilityReport) {
 	if r == nil || len(r.Cameras) == 0 {
 		return
@@ -458,6 +533,7 @@ func (s *Session) setLadderFromReport(r *control.CapabilityReport) {
 	s.mu.Lock()
 	s.q = q
 	s.mu.Unlock()
+	s.applyOutputBound(ladder)
 	log.Printf("session %s: quality ladder rebuilt (%d steps), top %s", s.ID, len(ladder), ladder[0].Label)
 }
 

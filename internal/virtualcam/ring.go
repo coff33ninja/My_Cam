@@ -30,18 +30,19 @@ const (
 // header is the in-memory view of MyCamVcmHeader. Field order is fixed and
 // matches vcam_ring.h; do not reorder.
 type header struct {
-	magic       uint64
-	version     uint32
-	width       uint32
-	height      uint32
-	fps         uint32
-	stride      uint32
-	frameBytes  uint32
-	slotCount   uint32
-	fourcc      uint32
-	producerSeq uint64
-	lastWriteMs uint64
-	reserved    [headerSize - 56]byte
+	magic         uint64
+	version       uint32
+	width         uint32
+	height        uint32
+	fps           uint32
+	stride        uint32
+	frameBytes    uint32
+	slotCount     uint32
+	fourcc        uint32
+	producerSeq   uint64
+	lastWriteMs   uint64
+	maxFrameBytes uint32 // reserved mapping capacity for one frame slot (ADR-005)
+	reserved      [headerSize - 60]byte
 }
 
 // slot is the in-memory view of MyCamVcmSlot.
@@ -80,3 +81,9 @@ func storeSlotReady(s *slot)           { atomic.StoreUint32(&s.ready, 1) }
 func clearSlotReady(s *slot)           { atomic.StoreUint32(&s.ready, 0) }
 func slotReady(s *slot) bool           { return atomic.LoadUint32(&s.ready) == 1 }
 func slotSeq(s *slot) uint64           { return atomic.LoadUint64(&s.seq) }
+func loadMaxFrameBytes(h *header) uint32 {
+	return atomic.LoadUint32(&h.maxFrameBytes)
+}
+func storeMaxFrameBytes(h *header, v uint32) {
+	atomic.StoreUint32(&h.maxFrameBytes, v)
+}

@@ -28,6 +28,7 @@ func TestLayoutParity(t *testing.T) {
 		{"header.fourcc", unsafe.Offsetof(header{}.fourcc), 36},
 		{"header.producerSeq", unsafe.Offsetof(header{}.producerSeq), 40},
 		{"header.lastWriteMs", unsafe.Offsetof(header{}.lastWriteMs), 48},
+		{"header.maxFrameBytes", unsafe.Offsetof(header{}.maxFrameBytes), 56},
 		{"slot.sizeof", unsafe.Sizeof(slot{}), uintptr(slotStride)},
 		{"slot.seq", unsafe.Offsetof(slot{}.seq), 0},
 		{"slot.ready", unsafe.Offsetof(slot{}.ready), 8},
@@ -221,4 +222,90 @@ func TestOpenValidatesHeader(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	r.Close()
+}
+
+// TestReservationBound exercises ADR-005: the mapping is created at a reserved
+// capacity larger than the initial geometry, the output bound can move anywhere
+// inside it via SetResolution, and moving beyond capacity is rejected. A second
+// producer that reuses the mapping inherits the header's capacity, never its
+// own (possibly larger) config.
+func TestReservationBound(t *testing.T) {
+	name := fmt.Sprintf("MyCamVcam_bound_%d", time.Now().UnixNano())
+	// Create the ring at 720p but reserve room for 1080p frames.
+	w, err := New(name, Config{Width: 1280, Height: 720, FPS: 30, MaxWidth: 1920, MaxHeight: 1080})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer w.Close()
+
+	if w.FrameBytes() != 1280*720*2 {
+		t.Fatalf("initial FrameBytes = %d, want %d", w.FrameBytes(), 1280*720*2)
+	}
+	if got := loadMaxFrameBytes(w.hdr); got != 1920*1080*2 {
+		t.Fatalf("max_frame_bytes = %d, want %d", got, 1920*1080*2)
+	}
+
+	// The bound may move up inside the reservation.
+	if err := w.SetResolution(1920, 1080, 60); err != nil {
+		t.Fatalf("SetResolution(1080p): %v", err)
+	}
+	if w.FrameBytes() != 1920*1080*2 {
+		t.Fatalf("FrameBytes after bound = %d, want %d", w.FrameBytes(), 1920*1080*2)
+	}
+	frame := make([]byte, w.FrameBytes())
+	for i := range frame {
+		frame[i] = 7
+	}
+	if err := w.Write(frame); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	r, err := Open(name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer r.Close()
+	got, err := r.Latest()
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if got.Width != 1920 || got.Height != 1080 || got.FPS != 60 || len(got.Data) != 1920*1080*2 {
+		t.Fatalf("consumer geometry = %dx%d@%d len %d, want 1920x1080@60 len %d",
+			got.Width, got.Height, got.FPS, len(got.Data), 1920*1080*2)
+	}
+	if got.Data[0] != 7 {
+		t.Fatalf("payload = %d, want 7", got.Data[0])
+	}
+
+	// Beyond capacity must be rejected, never silently truncated.
+	if err := w.SetResolution(3840, 2160, 30); err == nil {
+		t.Fatalf("SetResolution(4K) beyond reservation should fail")
+	}
+}
+
+// TestSecondWriterInheritsReservation verifies a producer that reuses an
+// existing mapping honors the header's reserved capacity even when its own
+// config asks for more.
+func TestSecondWriterInheritsReservation(t *testing.T) {
+	name := fmt.Sprintf("MyCamVcam_inherit_%d", time.Now().UnixNano())
+	w1, err := New(name, Config{Width: 320, Height: 240, FPS: 30, MaxWidth: 1280, MaxHeight: 720})
+	if err != nil {
+		t.Fatalf("New (first): %v", err)
+	}
+	defer w1.Close()
+
+	// Second writer's config requests a larger reservation than the mapping has;
+	// it must inherit the mapping's smaller capacity instead of overflowing.
+	w2, err := New(name, Config{Width: 1280, Height: 720, FPS: 30, MaxWidth: 1920, MaxHeight: 1080})
+	if err != nil {
+		t.Fatalf("New (second): %v", err)
+	}
+	defer w2.Close()
+
+	if err := w2.SetResolution(1920, 1080, 30); err == nil {
+		t.Fatalf("SetResolution beyond inherited capacity should fail")
+	}
+	if err := w2.SetResolution(1280, 720, 60); err != nil {
+		t.Fatalf("SetResolution within inherited capacity: %v", err)
+	}
 }

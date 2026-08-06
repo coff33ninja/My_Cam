@@ -74,6 +74,13 @@ type Config struct {
 	Height int
 	FPS    int
 	Format FourCC // defaults to FormatYUY2
+	// MaxWidth/MaxHeight reserve the mapping for a larger geometry than the
+	// initial one, so SetResolution can grow the frame without re-creating the
+	// mapping (ADR-005: output bound chosen once, ring created at the bound,
+	// never grown into). The header advertises max_frame_bytes accordingly.
+	// Defaults to Width/Height (no reservation) when <= 0.
+	MaxWidth  int
+	MaxHeight int
 }
 
 func (c *Config) normalized() (w, h, fps int, f FourCC) {
@@ -82,6 +89,18 @@ func (c *Config) normalized() (w, h, fps int, f FourCC) {
 	}
 	if c.Height <= 0 {
 		c.Height = 720
+	}
+	if c.MaxWidth <= 0 {
+		c.MaxWidth = c.Width
+	}
+	if c.MaxHeight <= 0 {
+		c.MaxHeight = c.Height
+	}
+	if c.MaxWidth < c.Width {
+		c.MaxWidth = c.Width
+	}
+	if c.MaxHeight < c.Height {
+		c.MaxHeight = c.Height
 	}
 	if c.FPS <= 0 {
 		c.FPS = 30
@@ -101,15 +120,16 @@ func mapToPtr(view uintptr) unsafe.Pointer {
 // Writer produces frames into the ring buffer. It is the only component
 // allowed to write shared memory.
 type Writer struct {
-	name   string
-	handle windows.Handle
-	view   unsafe.Pointer
-	hdr    *header
-	width  uint32
-	height uint32
-	fps    uint32
-	fourcc FourCC
-	seq    uint64
+	name          string
+	handle        windows.Handle
+	view          unsafe.Pointer
+	hdr           *header
+	width         uint32
+	height        uint32
+	fps           uint32
+	fourcc        FourCC
+	capFrameBytes uint32 // reserved capacity of one frame slot (== max_frame_bytes)
+	seq           uint64
 }
 
 // New creates (or reuses) the named file mapping and initializes the ring
@@ -122,9 +142,11 @@ func New(name string, cfg Config) (*Writer, error) {
 	if nfmt != FormatYUY2 {
 		return nil, fmt.Errorf("vcam: unsupported format fourcc %#x", uint32(nfmt))
 	}
-	stride := nw * 2
-	frameBytes := stride * nh
-	total := uint64(frameBase) + uint64(slotCount)*uint64(frameBytes)
+	capW, capH := cfg.MaxWidth, cfg.MaxHeight
+	capFrameBytes := capW * 2 * capH
+	// The mapping is sized for the reservation (cap), not the initial geometry,
+	// so the output bound can later move anywhere inside it (ADR-005).
+	total := uint64(frameBase) + uint64(slotCount)*uint64(capFrameBytes)
 
 	wn, err := windows.UTF16PtrFromString(name)
 	if err != nil {
@@ -159,16 +181,30 @@ func New(name string, cfg Config) (*Writer, error) {
 	}
 
 	w := &Writer{
-		name:   name,
-		handle: handle,
-		view:   mapToPtr(view),
-		width:  uint32(nw),
-		height: uint32(nh),
-		fps:    uint32(nfps),
-		fourcc: nfmt,
-		seq:    1,
+		name:          name,
+		handle:        handle,
+		view:          mapToPtr(view),
+		width:         uint32(nw),
+		height:        uint32(nh),
+		fps:           uint32(nfps),
+		fourcc:        nfmt,
+		capFrameBytes: uint32(capFrameBytes),
+		seq:           1,
 	}
 	w.hdr = (*header)(w.view)
+	// The real capacity is the mapping's reserved max_frame_bytes, which the
+	// creating producer wrote. If a peer reused a mapping created with a
+	// different (possibly smaller) reservation, this writer must honor the
+	// mapping's capacity, not its own config, or SetResolution could overflow.
+	if w.hdr.valid() {
+		if mf := loadMaxFrameBytes(w.hdr); mf > 0 {
+			w.capFrameBytes = mf
+		} else {
+			// Legacy mapping with no reservation: the real mapping size is
+			// unknown, so refuse to grow beyond the current frame.
+			w.capFrameBytes = w.hdr.frameBytes
+		}
+	}
 
 	if !w.hdr.valid() {
 		// Fresh mapping (or a stale file from a crashed run): write the header.
@@ -178,10 +214,11 @@ func New(name string, cfg Config) (*Writer, error) {
 		h.width = uint32(nw)
 		h.height = uint32(nh)
 		h.fps = uint32(nfps)
-		h.stride = uint32(stride)
-		h.frameBytes = uint32(frameBytes)
+		h.stride = uint32(nw * 2)
+		h.frameBytes = uint32(nw * 2 * nh)
 		h.slotCount = slotCount
 		h.fourcc = uint32(nfmt)
+		storeMaxFrameBytes(h, w.capFrameBytes)
 		storeSeq(h, 0)
 		storeWriteMs(h, 0)
 		for i := 0; i < int(slotCount); i++ {
@@ -235,14 +272,22 @@ func (w *Writer) SyncSeq() {
 	w.seq = loadSeq(w.hdr) + 1
 }
 
-// SetResolution updates the advertised geometry. Callers must restart the
-// feed around it; consumers pick the new size up at the next committed frame.
+// SetResolution updates the advertised geometry to any size inside the
+// mapping's reserved capacity (ADR-005). Callers must restart the feed around
+// it; consumers pick the new size up at the next committed frame. Returns an
+// error if the requested frame is larger than the mapping reserved for one
+// slot — the ring cannot be re-created mid-session, so the bound must have
+// been chosen within capacity at creation.
 func (w *Writer) SetResolution(width, height, fps int) error {
 	if width <= 0 || height <= 0 {
 		return fmt.Errorf("vcam: invalid resolution %dx%d", width, height)
 	}
 	if fps <= 0 {
 		fps = 30
+	}
+	if uint64(width)*2*uint64(height) > uint64(w.capFrameBytes) {
+		return fmt.Errorf("vcam: %dx%d exceeds reserved mapping capacity (%d bytes/frame)",
+			width, height, w.capFrameBytes)
 	}
 	h := w.hdr
 	h.width = uint32(width)

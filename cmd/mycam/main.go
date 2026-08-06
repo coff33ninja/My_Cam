@@ -11,7 +11,6 @@ import (
 	"github.com/mycam/mycam/internal/receiver"
 	"github.com/mycam/mycam/internal/signaling"
 	"github.com/mycam/mycam/internal/store"
-	"github.com/mycam/mycam/internal/virtualcam"
 )
 
 func main() {
@@ -53,8 +52,10 @@ func main() {
 	// Idle test card: while no phone is streaming, the ring carries a live
 	// test pattern (SMPTE bars + clock + pairing QR) so virtual camera
 	// consumers see a real image instead of black. The caption provider reads
-	// live server state every rendered frame.
-	idle, err := receiver.NewIdleFeed(virtualcam.Config{Width: 1280, Height: 720, FPS: 30})
+	// live server state every rendered frame. The config reserves the mapping
+	// up to 4K so sessions can set their native output bound inside it
+	// (ADR-005).
+	idle, err := receiver.NewIdleFeed(receiver.VcamConfig())
 	if err != nil {
 		log.Fatalf("idle feed init: %v", err)
 	}
