@@ -140,6 +140,37 @@ $env:PATH = "$javaBin;$env:PATH"
 $ver = cmd /c "`"$javaPath`" -version 2>&1" | Select-Object -First 1
 Write-Host "Java: $javaPath ($ver)"
 
+# --- preflight the SDK so Gradle fails with a clear message, not a cryptic one.
+# AGP 8.7.3 (libs.versions.toml) needs platform android-35 (compileSdk) and a
+# build-tools. sdkmanager can provision both when present.
+function Ensure-SdkComponent([string]$component, [string]$dir) {
+    if (Test-Path $dir) { return $true }
+    if ($SkipProvision) { return $false }
+    $sdkman = Join-Path $sdk 'cmdline-tools\latest\bin\sdkmanager.bat'
+    if (-not (Test-Path $sdkman)) { return $false }
+    Write-Host "SDK component $component missing -- installing via sdkmanager..."
+    & $sdkman "--sdk_root=$sdk" $component | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Host "  sdkmanager failed (exit $LASTEXITCODE)"; return $false }
+    Start-Sleep -Seconds 2
+    return (Test-Path $dir)
+}
+
+$platformDir = Join-Path $sdk 'platforms\android-35'
+if (-not (Ensure-SdkComponent 'platforms;android-35' $platformDir)) {
+    throw "SDK platform android-35 missing. Install it with: `"$sdk\cmdline-tools\latest\bin\sdkmanager.bat`" `"platforms;android-35`" (or point sdk.dir in android\local.properties at an SDK that has it)."
+}
+$bt = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+if (-not $bt) {
+    if (-not (Ensure-SdkComponent 'build-tools;35.0.0' (Join-Path $sdk 'build-tools\35.0.0'))) {
+        throw "no build-tools installed. Install with: `"$sdk\cmdline-tools\latest\bin\sdkmanager.bat`" `"build-tools;35.0.0`""
+    }
+    $bt = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+}
+Write-Host "  SDK platform: android-35 ($platformDir)"
+Write-Host "  build-tools:  $($bt.Name)"
+
 # --- build --------------------------------------------------------------------
 $variant = if ($Release) { 'release' } else { 'debug' }
 $task = ":app:assemble$((Get-Culture).TextInfo.ToTitleCase($variant))"

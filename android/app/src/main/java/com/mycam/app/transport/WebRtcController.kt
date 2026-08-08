@@ -10,7 +10,6 @@ import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
-import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -26,6 +25,7 @@ import org.webrtc.SessionDescription
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -42,6 +42,7 @@ class WebRtcController private constructor(context: Context) {
         private const val TAG = "WebRtcController"
         private const val CONTROL_CHANNEL = "control"
         private const val H264_FMTP = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"
+        private const val REPORT_EVERY = 120
 
         @Volatile
         private var instance: WebRtcController? = null
@@ -92,7 +93,7 @@ class WebRtcController private constructor(context: Context) {
     private var statsState = StatsState()
 
     init {
-        val encoderFactory = DefaultVideoEncoderFactory(rootEglBase.eglBaseContext, true, true)
+        val encoderFactory = LoggingVideoEncoderFactory(rootEglBase.eglBaseContext, true, true)
         val decoderFactory = DefaultVideoDecoderFactory(rootEglBase.eglBaseContext)
         factory = PeerConnectionFactory.builder()
             .setVideoEncoderFactory(encoderFactory)
@@ -151,13 +152,16 @@ class WebRtcController private constructor(context: Context) {
                 return
             }
             try {
+                val t0 = System.nanoTime()
                 val buffer = YuvConverter.imageToI420(image)
+                val t1 = System.nanoTime()
                 val frame = YuvConverter.toVideoFrame(
                     buffer,
                     image.imageInfo.rotationDegrees,
                     System.nanoTime(),
                 )
                 videoSource.capturerObserver.onFrameCaptured(frame)
+                frameStats.record(t0, t1)
             } catch (t: Throwable) {
                 Log.w(TAG, "frame push failed: ${t.message}")
             } finally {
@@ -165,6 +169,35 @@ class WebRtcController private constructor(context: Context) {
             }
         }
     }
+
+    /** Lightweight consumer telemetry: delivered fps + I420 convert cost. */
+    private class FrameStats {
+        var frames = 0
+        var windowStartNs = 0L
+        var convertNs = 0L
+
+        fun record(captureStartNs: Long, afterConvertNs: Long) {
+            if (frames == 0) windowStartNs = captureStartNs
+            frames++
+            convertNs += afterConvertNs - captureStartNs
+            if (frames >= REPORT_EVERY) {
+                val elapsedMs = (System.nanoTime() - windowStartNs) / 1_000_000
+                val fps = frames * 1000.0 / elapsedMs.coerceAtLeast(1)
+                Log.i(
+                    TAG,
+                    String.format(
+                        Locale.US,
+                        "consumer: frames=%d fps=%.1f avgConvert=%.2fms elapsed=%dms",
+                        frames, fps, convertNs / frames / 1_000_000.0, elapsedMs,
+                    )
+                )
+                frames = 0
+                convertNs = 0
+            }
+        }
+    }
+
+    private val frameStats = FrameStats()
 
     fun createOffer() {
         val pc = peerConnection ?: return

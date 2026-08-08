@@ -25,10 +25,23 @@ New-Item -ItemType Directory -Path $out -Force | Out-Null
 # Embed the Windows application manifest (requireAdministrator + PerMonitorV2
 # DPI) into the binary. go-winres reads cmd\mycam\winres\winres.json and emits
 # cmd\mycam\rsrc_windows_amd64.syso, which `go build` links automatically.
+# The version is pinned and the tool installed once into a project-local
+# .tools\bin, so builds are reproducible and the tool is not re-compiled on
+# every invocation (go run ...@latest did exactly that).
+$winresVer = 'v0.3.3'
+$toolsBin = Join-Path $root '.tools\bin'
+$winres = Join-Path $toolsBin 'go-winres.exe'
+if (-not (Test-Path $winres)) {
+    Write-Host "Installing go-winres $winresVer -> .tools\bin (one-time)..."
+    New-Item -ItemType Directory -Path $toolsBin -Force | Out-Null
+    $env:GOBIN = $toolsBin
+    & go install github.com/tc-hib/go-winres@$winresVer
+    if ($LASTEXITCODE -ne 0) { throw "go install go-winres@$winresVer failed (exit $LASTEXITCODE)" }
+}
 $mycamDir = Join-Path $root 'cmd\mycam'
 Push-Location $mycamDir
 try {
-    & go run github.com/tc-hib/go-winres@latest make
+    & $winres make
     if ($LASTEXITCODE -ne 0) { throw "go-winres failed (exit $LASTEXITCODE)" }
 } finally { Pop-Location }
 

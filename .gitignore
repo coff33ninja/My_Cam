@@ -22,3 +22,5 @@ vcam-mf/build/
 *.obj
 .jdk/
 cmd/mycam/rsrc_windows_*.syso
+
+# project-local build tools (go-winres etc.).tools/
